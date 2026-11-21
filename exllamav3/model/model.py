@@ -2,6 +2,7 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Callable
 import gc
+import os
 import torch
 from .config import Config
 from ..util import parse_int_list
@@ -605,8 +606,17 @@ class Model(Model_TPMixin, Model_LSMixin):
             the attention layers of DeepSeek-V4.1, whose layers read K/V pools and index selections owned by
             earlier layers, so a layer split cannot place them per layer). They load there first, every other
             module splits over the remaining budget, and a block whose attention sits elsewhere moves the
-            attention input and output across. Default: the first device of the split
+            attention input and output across. Default: the first device of the split. "local": nothing is
+            pinned; each attention layer loads with its block, a pool read on other devices keeps a replica on
+            each of them, and the rows each forward appends, the index selections and the candidate blocks reach
+            those devices through pinned host memory
         """
+
+        # TEMPORARY (DS1 measurement hook, not for merge): local attention without a tabbyAPI option
+        if attn_device is None and os.environ.get("EXL3_DS1_ATTN_LOCAL", "0") != "0":
+            attn_device = "local"
+        if os.environ.get("EXL3_DS1_VERBOSE", "0") != "0":
+            verbose = True
 
         if self.caps.get("load_with_target"):
             raise RuntimeError(

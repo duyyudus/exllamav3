@@ -179,6 +179,14 @@ class Model_LSMixin(ABC):
         # rolled back after an OoM keeps them (_unload_keep_pinned). Their transients are measured on
         # that device during the blocks' measuring forwards, since a block's forward runs its attention
         # there wherever the block itself lands
+        # attn_device = "local": no pinning; every such module loads with its block (see Model.load_gen)
+        local = attn_device == "local"
+        for module in modules:
+            for sm in module:
+                if "attn_device" in sm.caps:
+                    sm.caps["attn_device"] = not local
+                    if hasattr(sm, "split_local"):
+                        sm.split_local = local
         pinned = [sm for module in modules for sm in module if sm.caps.get("attn_device")]
         attn_dev = None
         if pinned:

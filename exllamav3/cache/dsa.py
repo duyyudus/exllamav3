@@ -93,26 +93,66 @@ class CacheLayer_dsa(CacheLayer):
         self.pool_idx = None
         self.device = None
         self._slot_bt = None
+        # Local attention (Model.load attn_device = "local"): copies of the pools on the devices of the readers that
+        # loaded elsewhere, with the number of readers on each. Page-major like the pools and listed in
+        # get_tensors(), so every page operation (copy_page, defragmentation, the CPU tier) moves them too; the rows
+        # a forward appends reach them through pull_rows
+        self.replicas = {}
+        self.replica_refs = {}
 
     @property
     def quant(self) -> bool:
         return self.k_bits > 0
 
+    def _alloc_pools(self, device: torch.device) -> dict:
+        t = dict(pool_c = None, pool_q = None, pool_s = None, pool_r = None, pool_idx = None)
+        if self.k_bits:
+            t["pool_q"] = torch.zeros((self.num_pages, self.epp, self.G * self.k_bits), dtype = torch.int32, device = device)
+            t["pool_s"] = torch.zeros((self.num_pages, self.epp, self.G), dtype = torch.half, device = device)
+        else:
+            t["pool_c"] = torch.zeros((self.num_pages, self.epp, self.D_c), dtype = torch.half, device = device)
+        t["pool_r"] = torch.zeros((self.num_pages, self.epp, self.D_r), dtype = torch.half, device = device)
+        if self.D_i:
+            t["pool_idx"] = torch.zeros((self.num_pages, self.epp, self.D_i), dtype = torch.half, device = device)
+        return t
+
     def alloc(self, device: torch.device):
         self.device = device
-        if self.k_bits:
-            self.pool_q = torch.zeros((self.num_pages, self.epp, self.G * self.k_bits), dtype = torch.int32, device = device)
-            self.pool_s = torch.zeros((self.num_pages, self.epp, self.G), dtype = torch.half, device = device)
-        else:
-            self.pool_c = torch.zeros((self.num_pages, self.epp, self.D_c), dtype = torch.half, device = device)
-        self.pool_r = torch.zeros((self.num_pages, self.epp, self.D_r), dtype = torch.half, device = device)
-        if self.D_i:
-            self.pool_idx = torch.zeros((self.num_pages, self.epp, self.D_i), dtype = torch.half, device = device)
+        for k, v in self._alloc_pools(device).items():
+            setattr(self, k, v)
 
     def free(self):
         self.device = None
         self.pool_c = self.pool_q = self.pool_s = self.pool_r = self.pool_idx = None
         self._slot_bt = None
+        self.replicas = {}
+        self.replica_refs = {}
+
+    def add_replica(self, device: torch.device):
+        """A reader of these pools loaded on device: keep a copy there (allocated now if the pools are)"""
+        device = torch.device(device)
+        if device == self.device:
+            return
+        self.replica_refs[device] = self.replica_refs.get(device, 0) + 1
+        if device not in self.replicas and self.device is not None:
+            self.replicas[device] = DSAReplica(self, device)
+
+    def drop_replica(self, device: torch.device):
+        device = torch.device(device)
+        n = self.replica_refs.get(device, 0) - 1
+        if n > 0:
+            self.replica_refs[device] = n
+        else:
+            self.replica_refs.pop(device, None)
+            self.replicas.pop(device, None)
+
+    def on(self, device: torch.device):
+        """The pools as a reader on device sees them: these, or the replica there"""
+        if self.device is None or torch.device(device) == torch.device(self.device):
+            return self
+        r = self.replicas.get(torch.device(device))
+        assert r is not None, f"DSA pool of layer {self.attention.layer_idx} on {self.device} has no replica on {device}"
+        return r
 
     def pool_c_view(self) -> torch.Tensor:
         """Flat nope pool for the attention kernels: (rows, D_c) fp16, or the packed
@@ -148,9 +188,15 @@ class CacheLayer_dsa(CacheLayer):
         self.pool_r[to_page, :ne].copy_(source.pool_r[from_page, :ne], non_blocking = True)
         if self.pool_idx is not None:
             self.pool_idx[to_page, :ne].copy_(source.pool_idx[from_page, :ne], non_blocking = True)
+        for d, r in self.replicas.items():
+            src = source.replicas.get(d)
+            if src is not None:
+                for a, b in zip(r.get_tensors(), src.get_tensors()):
+                    a[to_page, :ne].copy_(b[from_page, :ne], non_blocking = True)
 
     def get_tensors(self):
-        return [t for t in [self.pool_c, self.pool_q, self.pool_s, self.pool_r, self.pool_idx] if t is not None]
+        own = [t for t in [self.pool_c, self.pool_q, self.pool_s, self.pool_r, self.pool_idx] if t is not None]
+        return own + [t for r in self.replicas.values() for t in r.get_tensors()]
 
     def storage_size(self):
         rows = self.num_pages * self.epp
@@ -310,6 +356,96 @@ class DSV4State:
         self.window_beg = 0
         self.wshift = 0
         self.last_history = 0
+
+
+class DSAReplica:
+    """
+    Copy of a CacheLayer_dsa's pools on another device, for the readers there (local attention). Same shapes and
+    page layout; the attention kernels take it in place of the layer through the same attributes.
+    """
+
+    def __init__(self, primary: CacheLayer_dsa, device: torch.device):
+        self.primary = primary
+        self.device = device
+        for k, v in primary._alloc_pools(device).items():
+            setattr(self, k, v)
+        for k in ("k_bits", "compress_rate", "epp", "num_pages", "capacity", "D_c", "D_r", "D_i", "G"):
+            setattr(self, k, getattr(primary, k))
+
+    @property
+    def quant(self) -> bool:
+        return self.k_bits > 0
+
+    def pool_c_view(self) -> torch.Tensor:
+        if self.k_bits:
+            return self.pool_q.view(-1, self.G * self.k_bits)
+        return self.pool_c.view(-1, self.D_c)
+
+    def qc(self):
+        if self.k_bits:
+            return self.pool_s.view(-1, self.G), self.k_bits
+        return None
+
+    def get_tensors(self):
+        return [t for t in [self.pool_c, self.pool_q, self.pool_s, self.pool_r, self.pool_idx] if t is not None]
+
+
+# Local attention moves rows, selections and candidate masks between devices through pinned host memory: the
+# download on a side stream of the source device, ordered behind the event of the write that produced them (not
+# behind whatever that device queued since), the upload on the reading device's own stream. A peer copy without
+# P2P would instead run on the source device's stream behind a barrier with the destination's
+_side_streams = {}
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    s = _side_streams.get(device)
+    if s is None:
+        s = _side_streams[device] = torch.cuda.Stream(device)
+    return s
+
+
+def mark_written(device: torch.device) -> torch.cuda.Event:
+    """Event after what the current stream of device has queued so far (a producer's write)"""
+    ev = torch.cuda.Event()
+    ev.record(torch.cuda.current_stream(device))
+    return ev
+
+
+def pull_tensor(t: torch.Tensor, written: torch.cuda.Event, device: torch.device) -> torch.Tensor:
+    """Copy of t on device, through pinned host memory (see above)"""
+    side = _side_stream(t.device)
+    with torch.cuda.stream(side):
+        side.wait_event(written)
+        t.record_stream(side)
+        h = torch.empty(t.shape, dtype = t.dtype, pin_memory = True)
+        h.copy_(t, non_blocking = True)
+        done = torch.cuda.Event()
+        done.record(side)
+    torch.cuda.current_stream(device).wait_event(done)
+    r = torch.empty(t.shape, dtype = t.dtype, device = device)
+    r.copy_(h, non_blocking = True)
+    return r
+
+
+def pull_rows(primary: CacheLayer_dsa, replica: DSAReplica, src_rows: torch.Tensor, written: torch.cuda.Event,
+              dst_rows: torch.Tensor):
+    """Copy pool rows src_rows (flat, on the primary's device) into the replica at dst_rows (same rows, on the
+    replica's device)"""
+    side = _side_stream(primary.device)
+    pairs = list(zip(primary.get_tensors()[:len(replica.get_tensors())], replica.get_tensors()))
+    with torch.cuda.stream(side):
+        side.wait_event(written)
+        src_rows.record_stream(side)
+        hs = []
+        for a, _ in pairs:
+            g = a.view(-1, a.shape[-1]).index_select(0, src_rows)
+            h = torch.empty(g.shape, dtype = g.dtype, pin_memory = True)
+            h.copy_(g, non_blocking = True)
+            hs.append(h)
+        done = torch.cuda.Event()
+        done.record(side)
+    torch.cuda.current_stream(replica.device).wait_event(done)
+    for h, (_, b) in zip(hs, pairs):
+        b.view(-1, b.shape[-1]).index_copy_(0, dst_rows, h.to(replica.device, non_blocking = True))
 
 
 class DSV4LayerState:
