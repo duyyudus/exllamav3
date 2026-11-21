@@ -1354,17 +1354,26 @@ class DSV4Attention(Module):
         # sources select inside them. True in the mask = dropped block
         bs = self.candidate_block_size
         mode = self.candidate_mode if ec > self.candidate_topk_blocks * bs else None
-        cand = None
+        cand = cand_idx = None
         if mode == "source":
-            shared["cand"] = cand = torch.ones((seq, ec // bs + 1), dtype = torch.bool, device = x.device)
+            if self.split_local:
+                # Local attention: the kept blocks as indices (-1: dropped), not the mask. The readers on other
+                # devices copy them, and every reader rebuilds its slabs' rows of the mask from them: a fixed
+                # size per chunk, where the mask grows with the context
+                shared["cand_idx"] = cand_idx = torch.empty((seq, self.candidate_topk_blocks), dtype = torch.int32, device = x.device)
+                shared["cand_cols"] = ec // bs + 1
+            else:
+                shared["cand"] = cand = torch.ones((seq, ec // bs + 1), dtype = torch.bool, device = x.device)
+        elif mode == "use" and "cand_idx" in shared:
+            cand_idx = shared["cand_idx"]
+            if cand_idx.device != x.device:
+                if "cand_written" in shared:
+                    cand_idx = self._local_copy(shared, "cand_idx", cand_idx, shared["cand_written"], x.device)
+                else:
+                    cand_idx = to_device(cand_idx, x.device)
         elif mode == "use":
             # Preserved from the source layer's conversion pass; a resumed job holds it on the host
-            c = shared["cand"]
-            if self.split_local and c.device.type == "cuda" and c.device != x.device and "cand_written" in shared:
-                # Local attention: the mask stays on the source's device; this device takes a copy
-                cand = self._local_copy(shared, "cand", c, shared["cand_written"], x.device)
-            else:
-                shared["cand"] = cand = to_device(c, x.device)
+            shared["cand"] = cand = to_device(shared["cand"], x.device)
         k = min(self.index_topk, ec)
         K_pad = -(-k // 32) * 32
         indices = torch.empty((seq, K_pad), dtype = torch.int32, device = x.device)
@@ -1374,7 +1383,15 @@ class DSV4Attention(Module):
             if mode == "use":
                 # A row selects inside its candidate blocks: score only the blocks any row of the slab
                 # kept, then map the selection back to pool entry ids
-                drop = cand[r0:r1]
+                if cand is not None:
+                    drop = cand[r0:r1]
+                else:
+                    # The same rows of the mask, from the indices (invalid ones land in a spare column)
+                    nb = shared["cand_cols"]
+                    ci = cand_idx[r0:r1]
+                    drop = torch.ones((r1 - r0, nb + 1), dtype = torch.bool, device = x.device)
+                    drop.scatter_(1, torch.where(ci < 0, nb, ci).long(), False)
+                    drop = drop[:, :nb]
                 ent = ((~drop).any(dim = 0).nonzero() * bs + torch.arange(bs, device = x.device)).flatten()
                 ent = ent[ent < ec]
                 rows = ent if block_table is None else block_table.reshape(-1)[ent // epp].long() * epp + ent % epp
@@ -1396,7 +1413,10 @@ class DSV4Attention(Module):
                 last = ((pos0 + 1 + torch.arange(r0, r1, device = x.device)) // self.compress_rate - 1).clamp_(min = 0)
                 top = blk.scatter_(1, last.unsqueeze(1) // bs, float("inf")).topk(self.candidate_topk_blocks, dim = 1)
                 # unreachable blocks (score -inf) stay dropped
-                cand[r0:r1].scatter_(1, top.indices, top.values == ninf)
+                if cand is not None:
+                    cand[r0:r1].scatter_(1, top.indices, top.values == ninf)
+                else:
+                    cand_idx[r0:r1].copy_(torch.where(top.values == ninf, -1, top.indices))
             ext.dsa_topk(scores, sel, k, None, 0)
 
         # Row slabs bound the transient score matrix (selection is per row); the last slab absorbs
