@@ -2,7 +2,6 @@ from __future__ import annotations
 from functools import cached_property
 from typing import Callable
 import gc
-import os
 import torch
 from .config import Config
 from ..util import parse_int_list
@@ -611,12 +610,6 @@ class Model(Model_TPMixin, Model_LSMixin):
             each of them, and the rows each forward appends, the index selections and the candidate blocks reach
             those devices through pinned host memory
         """
-
-        # TEMPORARY (DS1 measurement hook, not for merge): local attention without a tabbyAPI option
-        if attn_device is None and os.environ.get("EXL3_DS1_ATTN_LOCAL", "0") != "0":
-            attn_device = "local"
-        if os.environ.get("EXL3_DS1_VERBOSE", "0") != "0":
-            verbose = True
 
         if self.caps.get("load_with_target"):
             raise RuntimeError(

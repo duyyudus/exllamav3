@@ -1000,6 +1000,22 @@ fast hops. Same bytes, so the same result. Read per call. Costs two pinned buffe
 (80 and 40 MiB for DeepSeek-V4.1 at 4096-token chunks, about 192 MiB of pinned host RAM once
 PyTorch's pinned allocator rounds them up to powers of two).
 
+### Local attention: `attn_device = "local"` (load option, not a variable)
+
+`EXL3_DS_FAIR_LOCK` and `EXL3_DS_ATTN_STAGE` only apply while DeepSeek-V4.1's attention layers are
+pinned to one device, which a split load does by default because later layers read the KV pools,
+index selections and candidate blocks of earlier ones. `Model.load(attn_device = "local")`
+(`--attn_device local` in model_init) pins nothing: each attention layer loads with its block, a
+pool read on other devices keeps a replica on each of them (page-major like the pool, so page
+copies, defragmentation and the host tiers move it too), and the rows each forward appends, the
+selections and the candidate masks reach those devices through pinned host memory, each once per
+device and chunk. Prefill then takes the stock pipeline depth and no attention lock. Costs VRAM on
+the reading devices (the layer-20 pool replica is 640 MiB at a 524,288-token cache, plus the
+attention weights and transients that move off the first device), so a split may need more CPU
+experts. Results differ from the pinned layout in rounding, since attention runs on other GPUs.
+Measured on the 5-GPU split above with 88 instead of 76 CPU experts: 13K-token prefill +13%,
+64K +16%, decode unchanged.
+
 ### `EXLLAMA_MASTER_ADDR` (default: `127.0.0.1`), `EXLLAMA_MASTER_PORT` (default: auto)
 
 Rendezvous address and port for the tensor-parallel backend. The port defaults to a free port

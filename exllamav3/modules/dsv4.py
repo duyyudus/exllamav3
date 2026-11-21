@@ -2014,7 +2014,7 @@ class DSV4Attention(Module):
                     if self.candidate_mode == "source":
                         sh["cand_written"] = sh["topk_written"]
             indices, k_len = sh["topk"]
-            if indices.device != device:
+            if self.split_local and indices.device != device:
                 indices = self._local_copy(sh, "topk", indices, sh["topk_written"], device)
 
         qc = None
