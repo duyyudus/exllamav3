@@ -769,6 +769,25 @@ reorders the fp32 k-slice reduction to rounding level). Set to `0` for the singl
 multiples of 256 (which otherwise take the N = 256 instances). Measurement knob; the N = 256
 instance is faster for those launches.
 
+### `EXL3_MOE_PREFILL_VARIANT` (default: `3`)
+
+Kernel for the fused MoE tier on CUDA Ampere and newer when an expert layer uses the mul1
+codebook at one uniform bitrate of 2.5, 3, 4 or 5 bits with dims that are multiples of 128 (any
+other layer keeps the original kernel). `3`: the persistent v2 kernel, one launch per row tier,
+with a per-tile height of up to 128 rows on the widest tier. `2`: v2 with the widest tier split
+into a 128-row and a 64-row launch. `1`: v2 at the caller's tile height. `0`: the original
+kernel. Read once at the first call; `exl3_moe_set_variant()` changes it at runtime, for A/B
+tests. Applies to every fused launch, not only prefill: decode batches too large for the
+bsz <= 8 kernels and streamed CPU experts as well. Measured on a 5-GPU split: fused-kernel time
+1.5x to 2.2x lower on RTX 3090, RTX 4090 and RTX PRO 5000; prefill 7% to 13% faster on
+GLM-5.3-Flash and DeepSeek-V4.1-Flash. Not bit-identical to `0` (rounding; error against an
+fp32 reference equal on sm_120, about 3x lower on sm_86, about 35% higher on sm_89), and
+deterministic with `EXL3_MOE_FUSED_DET=1`. The scheduler keeps its state in its own region of
+the lock buffer. A broken scheduling invariant, or a block that waits 10 s with no progress,
+aborts the launch with a CUDA error (device message `exl3_moe_v2: ...`) instead of hanging or
+writing wrong results. Builds compiled with `-DEXL3_MOE_V2_STRESS` add random delays and
+injected faults for testing, set through `exl3_moe_v2_debug()`.
+
 ### `EXL3_MOE_FUSED_ROWS_WIDE` (default: `256`)
 
 Fused-tier row capacity per expert for layers that use the wide tiles (see `EXL3_MOE_MTILE`);

@@ -19,6 +19,12 @@
     // cooperative launch (see EXL3_COOP_LAUNCH in coop_autotune.cuh)
     #define EXL3_GRID_BARRIER_OFFSET (MOE_SCHED_OFFSET + MOE_SCHED_INTS)
     #define EXL3_GRID_BARRIER_INTS 2
+#else
+    // Slot scheduler of the v2 MoE kernel (exl3_moe_v2::GlobalSched), in its own 64-byte aligned region
+    // after the others: it leaves its active-expert tables behind, which the GEMM column locks at the
+    // start of the buffer must never see
+    #define MOE_V2_SCHED_OFFSET (((MOE_SCHED_OFFSET + MOE_SCHED_INTS) + 15) & ~15)
+    #define MOE_V2_SCHED_INTS (16 * 1024)
 #endif
 
 // Workspace size

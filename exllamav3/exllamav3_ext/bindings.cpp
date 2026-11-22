@@ -318,6 +318,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("blocksparse_mlp_routing", &blocksparse_mlp_routing, "blocksparse_mlp_routing");
     m.def("exl3_moe_max_concurrency", &exl3_moe_max_concurrency, "exl3_moe_max_concurrency");
     m.def("exl3_moe", &exl3_moe, "exl3_moe");
+    m.def("exl3_moe_set_variant", &exl3_moe_set_variant, "exl3_moe_set_variant");
+    m.def("exl3_moe_get_variant", &exl3_moe_get_variant, "exl3_moe_get_variant");
+    m.def("exl3_moe_v2_debug", &exl3_moe_v2_debug, "exl3_moe_v2_debug");
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
     m.def("exl3_moe_coop_set_variant", &exl3_moe_coop_set_variant, "exl3_moe_coop_set_variant");

@@ -11,11 +11,48 @@ namespace cg = cooperative_groups;
 #include "bits_k.cuh"
 #include "exl3_devctx.cuh"
 #include <set>
+#include <map>
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_moe_pipe_instances_rdna.cuh"
     #include "../rocm/quant/exl3_moe_inner_rdna.cuh"   // moe_pipe::smem_launch_bytes
-    #include <map>
+#else
+    #include "comp_units/exl3_moe_v2_instances.cuh"
 #endif
+
+static int g_moe_prefill_variant = -1;
+
+void exl3_moe_set_variant(int v)
+{
+    g_moe_prefill_variant = v;
+}
+
+int exl3_moe_get_variant()
+{
+    if (g_moe_prefill_variant < 0)
+    {
+        const char* e = getenv("EXL3_MOE_PREFILL_VARIANT");
+        g_moe_prefill_variant = e ? atoi(e) : 3;
+    }
+    return g_moe_prefill_variant;
+}
+
+// Test hooks of the v2 kernel on the current device: max random delay (ns) at scheduler hand-offs, injected
+// fault (1 lost completion, 2 double count, 3 corrupt slot, 4 lost init signal), delay seed and watchdog
+// timeout (ms, 0 = default). Only builds compiled with -DEXL3_MOE_V2_STRESS read them; returns whether this
+// build does
+bool exl3_moe_v2_debug(int delay_ns, int fault, int seed, int watchdog_ms)
+{
+#if defined(EXL3_MOE_V2_STRESS) && !defined(USE_ROCM)
+    int device;
+    cudaGetDevice(&device);
+    int* locks = DevCtx::instance().get_locks(device);
+    int vals[4] = { delay_ns, fault, seed, watchdog_ms };
+    cuda_check(cudaMemcpy(locks + MOE_V2_SCHED_OFFSET + EXL3_MOE_V2_DBG_OFFSET, vals, sizeof(vals), cudaMemcpyHostToDevice));
+    return true;
+#else
+    return false;
+#endif
+}
 
 std::set<void*> moe_kernel_attr_set[MAX_DEVICES] = {};
 
@@ -413,6 +450,139 @@ void exl3_moe
     // so clamping the request to the device limit never excludes a shape here; it only stops
     // Turing's 64 KB cap from rejecting the fixed 90 KB ask.
     int smem_max = DevCtx::instance().get_smem_request(device);
+
+#if !defined(USE_ROCM)
+    // Fast persistent slot-machine prefill MoE kernel (v2): Ampere+, mul1, uniform {2.5, 3, 4, 5} bpw.
+    // Variant 1 = BM <= 64 only; Variant 2 = split [count_lo..count_hi] into BM=128 ([81..hi]) + BM=64 ([lo..80])
+    // when m_tile >= 64 and multi-expert (halves B dequant & B global traffic for heavy experts!).
+    const int v2_var = exl3_moe_get_variant();
+    if (v2_var >= 1 &&
+        cc >= CC_AMPERE &&
+        cb_idx == 1 &&
+        K > 0 &&
+        ((half_k && K == 2) || (!half_k && (K == 3 || K == 4 || K == 5))) &&
+        (hidden_dim % 128 == 0) && (intermediate_dim % 128 == 0) &&
+        hidden_dim >= 128 && intermediate_dim >= 128 &&
+        temp_state_g.is_contiguous() && temp_state_u.is_contiguous() &&
+        temp_intermediate_g.is_contiguous() && temp_intermediate_u.is_contiguous() &&
+        num_experts <= 4096)
+    {
+        auto lookup_v2 = [&](int bm_req) -> MoeV2Kernel {
+            if (half_k)      return exl3_moe_v2_kernel_h2(bm_req);
+            else if (K == 3) return exl3_moe_v2_kernel_k3(bm_req);
+            else if (K == 4) return exl3_moe_v2_kernel_k4(bm_req);
+            else if (K == 5) return exl3_moe_v2_kernel_k5(bm_req);
+            return {nullptr, 0};
+        };
+
+        auto launch_v2_range = [&](int bm_req, int lo_r, int hi_r, int n_act_est) -> bool {
+            if (lo_r > hi_r) return true;
+            MoeV2Kernel mk = lookup_v2(bm_req);
+            if (mk.fn == nullptr || mk.smem_bytes > smem_max) return false;
+            static std::map<void*, int> v2_bps_cache[MAX_DEVICES];
+            if (moe_kernel_attr_set[device].find((void*) mk.fn) == moe_kernel_attr_set[device].end())
+            {
+                cudaFuncSetAttribute((const void*) mk.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
+                cudaFuncSetAttribute((const void*) mk.fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                moe_kernel_attr_set[device].insert((void*) mk.fn);
+                cuda_check(cudaPeekAtLastError());
+            }
+            int bps = 2;
+            auto it = v2_bps_cache[device].find((void*) mk.fn);
+            if (it == v2_bps_cache[device].end())
+            {
+                int nb = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, (const void*) mk.fn, 256, mk.smem_bytes) == cudaSuccess && nb >= 1)
+                    bps = nb;
+                v2_bps_cache[device][(void*) mk.fn] = bps;
+            }
+            else bps = it->second;
+
+            int grid_blocks = num_sms * bps;
+            if (n_act_est > 0)
+            {
+                int bm = (bm_req >= 128) ? 128 : ((bm_req >= 64) ? 64 : ((bm_req >= 32) ? 32 : 16));
+                int max_rows_est = (int) MIN(max_tokens_per_expert, (size_t) MAX(1, hi_r));
+                int max_tm = (max_rows_est + bm - 1) / bm;
+                int max_gu = (act_function != MOE_ACT_RELU2_NOGATE ? 2 : 1) * max_tm * (int) (intermediate_dim / 128);
+                int max_d  = max_tm * (int) (hidden_dim / 128);
+                int max_par = n_act_est * MAX(max_gu, max_d);
+                if (max_par > 0 && max_par < grid_blocks) grid_blocks = max_par;
+            }
+            int v2_conc = (int) MIN(concurrency, (size_t) MOE_MAX_GROUPS);
+            if (n_act_est > 0 && n_act_est < v2_conc) v2_conc = n_act_est;
+
+            // The kernel's scheduler state lives in its own region, not at the GEMM column locks
+            int* v2_sched = locks + MOE_V2_SCHED_OFFSET;
+
+            // Typed launch through the kernel pointer (EXL3_MOE_KERNEL_ARGS signature): a change to the argument
+            // list fails to compile here instead of passing a misaligned void* argument array
+            mk.fn<<<dim3(grid_blocks, 1, 1), dim3(256, 1, 1), mk.smem_bytes, stream>>>
+            (
+                (const half*) hidden_state.data_ptr(),
+                (half*) temp_state_g.data_ptr(),
+                (half*) temp_state_u.data_ptr(),
+                (half*) temp_intermediate_g.data_ptr(),
+                (half*) temp_intermediate_u.data_ptr(),
+                (float*) output_state.data_ptr(),
+                (const uint16_t**) gate_ptrs_trellis.data_ptr(),
+                (const half**) gate_ptrs_suh.data_ptr(),
+                (const half**) gate_ptrs_svh.data_ptr(),
+                (const uint16_t**) up_ptrs_trellis.data_ptr(),
+                (const half**) up_ptrs_suh.data_ptr(),
+                (const half**) up_ptrs_svh.data_ptr(),
+                (const uint16_t**) down_ptrs_trellis.data_ptr(),
+                (const half**) down_ptrs_suh.data_ptr(),
+                (const half**) down_ptrs_svh.data_ptr(),
+                (const int64_t*) expert_count.data_ptr(),
+                (const int64_t*) token_sorted.data_ptr(),
+                (const half*) weight_sorted.data_ptr(),
+                (int) hidden_dim,
+                (int) intermediate_dim,
+                (int) num_experts,
+                (int) num_experts_per_tok,
+                (int) max_tokens_per_expert,
+                v2_conc,
+                act_limit,
+                act_function,
+                K2_gate,
+                K2_up,
+                K2_down,
+                v2_sched,
+                (float*) _output_scratch,
+                (const int64_t*) _fused_base,
+                lo_r,
+                hi_r
+            );
+            cuda_check(cudaPeekAtLastError());
+            return true;
+        };
+
+        // Variant 3: single-launch dynamic step16 (BM_MAX=128, exact MT_EFF in 1..8, balanced 2-tile split)
+        // Variant 2: two-launch split [81..hi] -> BM=128 and [lo..80] -> BM=64
+        const int bm128_thresh = 80;
+        if (v2_var >= 3 && m_tile >= 64 && max_tokens_per_expert >= 128 &&
+            (num_active < 0 || num_active >= 4))
+        {
+            if (launch_v2_range(129, count_lo, count_hi, num_active))
+                return;
+        }
+        else if (v2_var == 2 && m_tile >= 64 && max_tokens_per_expert >= 128 &&
+                 count_hi > bm128_thresh && (num_active < 0 || num_active >= 4))
+        {
+            int hi_lo = MAX(count_lo, bm128_thresh + 1);
+            int lo_hi = MIN(count_hi, bm128_thresh);
+            if (launch_v2_range(128, hi_lo, count_hi, num_active) &&
+                (lo_hi < count_lo || launch_v2_range(64, count_lo, lo_hi, num_active)))
+                return;
+        }
+        else
+        {
+            if (launch_v2_range(m_tile, count_lo, count_hi, num_active))
+                return;
+        }
+    }
+#endif
 
     int N_off = 0;
     if (hidden_dim % 256 == 0 && intermediate_dim % 256 == 0 && moe_tile_n_override() != 128) N_off = 1;

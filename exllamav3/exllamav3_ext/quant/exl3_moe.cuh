@@ -4,6 +4,9 @@
 #include "../graph.cuh"
 
 int exl3_moe_max_concurrency(int device);
+void exl3_moe_set_variant(int v);
+int exl3_moe_get_variant();
+bool exl3_moe_v2_debug(int delay_ns, int fault, int seed, int watchdog_ms);
 
 void exl3_moe
 (

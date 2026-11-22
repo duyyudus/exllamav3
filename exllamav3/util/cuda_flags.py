@@ -52,6 +52,7 @@ HIP_EXCLUDED_SOURCES = {
     # (EXL3_MOE_MTILE)
     "quant/comp_units/exl3_moe_inst_*_m32.cu",
     "quant/comp_units/exl3_moe_inst_*_m64.cu",
+    "quant/comp_units/exl3_moe_v2_inst_*.cu",
 }
 
 
