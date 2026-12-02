@@ -199,6 +199,24 @@ def test_odd_shapes(device):
     run_case(device, 17, 6, 6, 6, 2, H = 384, Hi = 384, I = 1152, Ho = 384, H_out = 384)
 
 
+@pytest.mark.parametrize("K", [2.5, 3])
+@pytest.mark.parametrize("wide_slots", [32, 12])
+@pytest.mark.parametrize("bsz", [1, 2, 5])
+def test_wide_slot_threshold(device, K, wide_slots, bsz):
+    """Down projection over 144 k-slices (I = 2304, DeepSeek-V4.1-Flash's expert width), where Blackwell takes the
+    wide 128-column tile from EXL3_MOE_COOP_BW_WIDE_SLOTS slots on (default 12, previously 32) and the narrow tile
+    below. At top-6, bsz 1 / 2 / 5 are 6 / 12 / 30 slots: threshold 12 runs both tiles, threshold 32 only the narrow
+    one. Other architectures always take the wide tile, so there both settings run the same kernels"""
+    saved = ext.exl3_moe_coop_get_bw_wide_slots()
+    ext.exl3_moe_coop_set_bw_wide_slots(wide_slots)
+    try:
+        assert ext.exl3_moe_coop_get_bw_wide_slots() == wide_slots
+        run_case(device, 40 + bsz, K, K, K, 2, H = 4096, Hi = 4096, I = 2304, Ho = 4096, H_out = 4096,
+                 E = 8, topk = 6, bsz = bsz, shared = "plain")
+    finally:
+        ext.exl3_moe_coop_set_bw_wide_slots(saved)
+
+
 def _device_still_works(device):
     # A launch error left pending by the call would surface in the next unrelated launch
     y = torch.ones(4, device = device) * 2

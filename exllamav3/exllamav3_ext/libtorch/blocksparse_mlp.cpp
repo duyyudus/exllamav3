@@ -89,10 +89,12 @@ void BC_BlockSparseMLP::run_bszN
     if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights)) return;
 #endif
 
-    // Shared experts run through their own multi-row graph first (same stream); the kernel adds
-    // the result into the routed sum, through the sigmoid gate when there is one
+    // Shared experts run first (same stream); the routed launch adds the result into the routed
+    // sum, through the sigmoid gate when there is one. At bsz 1 the one-expert fused coop launch
+    // beats the dense graph; for multi-row verification (bsz > max_bsz), BC_GatedMLP's graphed
+    // dense path stays flat across rows without per-row epilogue serialization or ksplit collapse.
     c10::optional<at::Tensor> sh_o;
-    if (sh_coop)
+    if (sh_coop && num_tokens <= exl3_moe_shared_coop_get_max_bsz())
     {
         // One-expert fused launch at the shared expert's own bit width (expert 0, weight 1);
         // the sigmoid gate, if any, is applied by the routed launch when it merges the result

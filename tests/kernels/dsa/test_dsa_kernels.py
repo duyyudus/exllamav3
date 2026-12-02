@@ -271,6 +271,8 @@ def test_attn_qc_staging(device, monkeypatch, i, case, derot, groups, bits):
 INDEXER_CASES = [
     (64, 512, 64, 128), (2048, 512, 64, 128), (7, 33, 4, 16), (128, 4096, 64, 128),
     (1, 512, 64, 128), (1, 13, 64, 128), (2, 4096, 64, 128), (3, 33, 4, 16),
+    # either side of the few-query kernel's row ceiling (dsa_indexer_fewq_max_r, default 16), production head shapes
+    (8, 4096, 32, 128), (16, 4096, 64, 128), (17, 4096, 64, 128),
 ]
 
 
@@ -293,6 +295,33 @@ def test_indexer_scores(device, i, R, T, H_i, D_i):
         rel = (got[fin] - ref[fin]).abs().max().item() / max(ref[fin].abs().max().item(), 1e-6)
         assert rel < 6e-3, f"rel err {rel:.2e}"
     assert (got[~fin] == -float("inf")).all(), "positions past the causal bound must score -inf"
+
+
+@pytest.mark.parametrize("R", [5, 8, 16, 17])
+def test_indexer_fewq_ceiling(device, monkeypatch, R):
+    """dsa_indexer_scores runs the few-query kernel up to dsa_indexer_fewq_max_r rows (EXL3_DSA_INDEXER_FEWQ_MAX_R,
+    default 16) and the query-tiled kernel above it. With the ceiling at 4 (its old value) and at 16, rows 5..16 take
+    the two kernels, which must agree up to fp32 summation order, with the same -inf (causal bound) positions; past
+    both ceilings (17 rows) both settings take the tiled kernel, so the scores are bitwise equal"""
+    torch.manual_seed(900 + R)
+    H_i, D_i, T, m = 64, 128, 4096, 4
+    q_idx = torch.randn((R, H_i, D_i), dtype = torch.half, device = device) * 0.2
+    w = torch.randn((R, H_i), dtype = torch.half, device = device) * 0.2
+    k_idx = torch.randn((T, D_i), dtype = torch.half, device = device) * 0.2
+    q_pos0 = (T - 64) * m   # most keys visible, the last ones masked for the early rows
+    scores = {}
+    for ceiling in (4, 16):
+        monkeypatch.setattr(dsa_triton, "dsa_indexer_fewq_max_r", ceiling)
+        scores[ceiling] = dsa_indexer_scores(q_idx, w, k_idx, q_pos0, m, T).float()
+    old, new = scores[4], scores[16]
+    fin = torch.isfinite(old)
+    assert torch.equal(fin, torch.isfinite(new)), "the two kernels must mask the same positions"
+    assert (~fin).any() and fin.any()
+    if R > 16:
+        assert torch.equal(old, new), "past the ceiling both settings must run the tiled kernel"
+    else:
+        rel = (new[fin] - old[fin]).abs().max().item() / old[fin].abs().max().item()
+        assert rel < 1e-3, f"few-query vs tiled rel diff {rel:.2e}"
 
 
 TOPK_CASES = [

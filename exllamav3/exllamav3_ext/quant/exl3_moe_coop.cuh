@@ -155,6 +155,16 @@ void exl3_moe_coop
 int exl3_moe_coop_get_variant();
 void exl3_moe_coop_set_variant(int v);
 
+// Blackwell wide-tile slot threshold for kslices in [128, 256) (default 12; previously 32)
+int exl3_moe_coop_get_bw_wide_slots();
+void exl3_moe_coop_set_bw_wide_slots(int v);
+
+// Max token batch size that routes the shared expert through exl3_moe_coop (default 1;
+// bsz > max_bsz uses BC_GatedMLP's graphed dense path, which avoids per-row epilogue and
+// ksplit collapse on single-expert multi-row verification passes)
+int exl3_moe_shared_coop_get_max_bsz();
+void exl3_moe_shared_coop_set_max_bsz(int v);
+
 // Length of the int32 scratch for a module: completion counters + run table (slots_max =
 // MAX_BSZN * top_k)
 inline int64_t exl3_moe_coop_ctr_len(int64_t slots_max, int64_t bsz_max, int64_t I, int64_t Ho)

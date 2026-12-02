@@ -143,12 +143,36 @@ static int moe_coop_wide_mode()
     return mode;
 }
 
+static int moe_coop_bw_wide_slots_ = -1;
+int exl3_moe_coop_get_bw_wide_slots()
+{
+    if (moe_coop_bw_wide_slots_ < 0)
+    {
+        const char* env = std::getenv("EXL3_MOE_COOP_BW_WIDE_SLOTS");
+        moe_coop_bw_wide_slots_ = env ? atoi(env) : 12;
+    }
+    return moe_coop_bw_wide_slots_;
+}
+void exl3_moe_coop_set_bw_wide_slots(int v) { moe_coop_bw_wide_slots_ = v; }
+
+static int moe_shared_coop_max_bsz_ = -1;
+int exl3_moe_shared_coop_get_max_bsz()
+{
+    if (moe_shared_coop_max_bsz_ < 0)
+    {
+        const char* env = std::getenv("EXL3_MOE_SHARED_COOP_MAX_BSZ");
+        moe_shared_coop_max_bsz_ = env ? atoi(env) : 1;
+    }
+    return moe_shared_coop_max_bsz_;
+}
+void exl3_moe_shared_coop_set_max_bsz(int v) { moe_shared_coop_max_bsz_ = v; }
+
 static bool moe_coop_pick_wide(int kslices, int slots, int device)
 {
     const int mode = moe_coop_wide_mode();
     if (mode >= 0) return mode != 0;
     if (DevCtx::instance().get_cc(device) < CC_BLACKWELL) return true;
-    return kslices >= 256 || (kslices >= 128 && slots >= 32);
+    return kslices >= 256 || (kslices >= 128 && slots >= exl3_moe_coop_get_bw_wide_slots());
 }
 
 // Dynamic shared memory above the 48 KB default needs an opt-in per kernel and device (the attribute is set on the

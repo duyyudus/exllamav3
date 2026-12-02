@@ -75,14 +75,32 @@ MLA counterpart of `EXL3_BC_ATTN`: decode steps (q_len ≤ 16) of an MLA layer r
 graph-captured C++ block (projections, absorb, latent attention, unfold, o_proj). Set to `0` to
 force the eager dispatch path, for A/B testing.
 
-### `EXL3_MOE_SHARED_COOP` (default: `1`)
+### `EXL3_DSA_INDEXER_FEWQ_MAX_R` (default: `16`)
 
-MoE layers with a shared expert run it, at decode batch sizes, as a one-expert launch of the fused
-expert kernels (at the shared expert's own bit width) instead of the three separate GEMV launches
-of its own graph; the routed launch merges the result as before. Applies to EXL3-quantized gated
-shared experts with 128-aligned widths and no post-norm. Under tensor parallelism such a shared
-expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
-rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
+Row ceiling for `_dsa_indexer_fewq_kernel` in `dsa_indexer_scores` (eager DSA / MLA / QSA indexer
+scoring). At or below this query count the kernel puts the indexer heads on the MMA M dimension;
+above it `_dsa_indexer_kernel` tiles query rows in `BLOCK_M = 64` slabs, which wastes most of the
+tile on speculative-verification widths of 5 to 8 rows (5.7× to 9.3× slower at 5 rows and 3.5× to
+6.2× slower at 8 rows on sm_86, sm_89 and sm_120). Previously hardcoded at `4`. `16` covers every
+speculative-verification and small-batch decode shape with wide margin; `dsa_triton.dsa_indexer_fewq_max_r`
+can be mutated at runtime for A/B testing.
+
+### `EXL3_MOE_SHARED_COOP` (default: `1`), `EXL3_MOE_SHARED_COOP_MAX_BSZ` (default: `1`)
+
+MoE layers with a shared expert run it, at decode batch sizes up to `EXL3_MOE_SHARED_COOP_MAX_BSZ`,
+as a one-expert launch of the fused expert kernels (at the shared expert's own bit width) instead
+of the three separate GEMV launches of its own graph; the routed launch merges the result as
+before. Applies to EXL3-quantized gated shared experts with 128-aligned widths and no post-norm.
+Under tensor parallelism such a shared expert is placed whole on one rank (its contribution enters
+the all-reduce from that rank only) rather than split across ranks. Set `EXL3_MOE_SHARED_COOP=0` to
+keep the separate graph and the tensor split.
+
+Above `EXL3_MOE_SHARED_COOP_MAX_BSZ` (multi-row speculative verification, bsz 2..8), the shared
+expert falls through to `BC_GatedMLP`'s graphed dense path (`exl3_mgemm` + activation + `exl3_gemm`),
+which stays flat across 2..8 rows instead of losing SM occupancy and serializing per-row epilogues
+in the one-expert coop launch (over 2× faster at 8 rows on DeepSeek-V4.1, GLM-5.3 and Qwen3.8,
+while keeping `sh_coop`'s win at bsz 1). `exllamav3_ext.exl3_moe_shared_coop_set_max_bsz(v)` changes
+the ceiling at runtime (set to `8` for the previous all-bsz behavior).
 
 ### `EXL3_HC_FOLD` (default: `0` on CUDA, `1` on ROCm)
 
@@ -619,12 +637,16 @@ Split-k factor of the fused decode MoE kernels: `n` runs every column chunk as `
 disjoint k ranges whose partial sums the last-arriving block adds. Measured as neutral to harmful
 on every GPU here, so the default is no split. Testing knob only.
 
-### `EXL3_MOE_COOP_WIDE` (default: unset)
+### `EXL3_MOE_COOP_WIDE` (default: unset), `EXL3_MOE_COOP_BW_WIDE_SLOTS` (default: `12`)
 
 Tile geometry of the fused decode MoE kernels (the bsz <= 8 path of `BlockSparseMLP`): `0` forces
 the narrow tile (32 columns per block, k split 16 ways), `1` the wide one (128 columns per block,
-4 x 4 warps). Unset picks per stage: wide on Ampere/Ada at every shape, on Blackwell only for
-k >= 4096 or k >= 2048 with 32 or more (token, expert) slots. Testing knob only.
+4 x 4 warps). Unset picks per stage: wide on Ampere/Ada at every shape, on Blackwell for k >= 4096
+or k >= 2048 with at least `EXL3_MOE_COOP_BW_WIDE_SLOTS` (token, expert) slots (default `12`,
+previously `32`). Lowering the slot threshold from 32 to 12 keeps the narrow tile on single-row
+passes (6 to 8 slots) while switching 2..5-row speculative passes on k = 2048..2304 (DeepSeek-V4.1
+and GLM-5.3 down projections) to the wide tile, cutting Blackwell routed-expert latency by 9% to
+12%. `exllamav3_ext.exl3_moe_coop_set_bw_wide_slots(v)` changes it at runtime. Testing knobs only.
 
 ### `EXL3_MOE_COOP_VARIANT` (default: `5`)
 

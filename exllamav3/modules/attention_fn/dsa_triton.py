@@ -39,6 +39,11 @@ from ...util.tensor import g_tensor_cache
 # compile in debug mode, so force TRITON_DEBUG before any compilation
 dsa_debug_bounds = os.environ.get("EXL3_DSA_DEBUG_BOUNDS", "0") != "0"
 
+# Row ceiling for _dsa_indexer_fewq_kernel (heads as MMA M dim); above this, _dsa_indexer_kernel
+# tiles queries in BLOCK_M=64 slabs. On sm_86/sm_89/sm_120 fewq stays faster through ~32 rows;
+# 16 covers speculative verification and small batches with wide margin across architectures.
+dsa_indexer_fewq_max_r = int(os.environ.get("EXL3_DSA_INDEXER_FEWQ_MAX_R", "16"))
+
 import triton
 import triton.language as tl
 
@@ -1213,7 +1218,7 @@ def dsa_indexer_scores(
             and scores.stride(1) == 1 and scores.stride(0) == S_stride, \
             "dsa_indexer_scores: score backing must be a row-contiguous (>= R, >= T rounded to the tile) view"
     with torch.cuda.device(q_idx.device):
-        if R <= 4:
+        if R <= dsa_indexer_fewq_max_r:
             # Few-query (decode) shape: heads as the MMA M dim, one dot per key tile --
             # the query-tiled kernel degenerates to a serial head loop over padding here
             f_args = (q_idx, weights, k_idx, scores, T, R, q_pos0, bound_max, bt, 0)

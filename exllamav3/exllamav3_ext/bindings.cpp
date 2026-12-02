@@ -325,6 +325,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
     m.def("exl3_moe_coop_set_variant", &exl3_moe_coop_set_variant, "exl3_moe_coop_set_variant");
     m.def("exl3_moe_coop_get_variant", &exl3_moe_coop_get_variant, "exl3_moe_coop_get_variant");
+    m.def("exl3_moe_coop_set_bw_wide_slots", &exl3_moe_coop_set_bw_wide_slots, "exl3_moe_coop_set_bw_wide_slots");
+    m.def("exl3_moe_coop_get_bw_wide_slots", &exl3_moe_coop_get_bw_wide_slots, "exl3_moe_coop_get_bw_wide_slots");
+    m.def("exl3_moe_shared_coop_set_max_bsz", &exl3_moe_shared_coop_set_max_bsz, "exl3_moe_shared_coop_set_max_bsz");
+    m.def("exl3_moe_shared_coop_get_max_bsz", &exl3_moe_shared_coop_get_max_bsz, "exl3_moe_shared_coop_get_max_bsz");
 
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
     m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");
