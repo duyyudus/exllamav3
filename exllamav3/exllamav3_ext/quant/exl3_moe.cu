@@ -558,17 +558,32 @@ void exl3_moe
             return true;
         };
 
+        // The scheduler packs a phase's task count in 16 bits (pack_state): a range whose largest expert
+        // would need more tasks than that runs on the baseline kernel. Checked before any launch, since a
+        // two-launch split whose second launch fell back would run its first range twice
+        auto v2_tasks_fit = [&](int bm_req, int hi_r) -> bool {
+            int64_t bm = (bm_req >= 128) ? 128 : ((bm_req >= 64) ? 64 : ((bm_req >= 32) ? 32 : 16));
+            int64_t rows = (int64_t) MIN(max_tokens_per_expert, (size_t) MAX(1, hi_r));
+            int64_t had_rows = (bm <= 16) ? 2 : 4;
+            int64_t tiles_m = (rows + bm - 1) / bm;
+            int64_t had = (rows + had_rows - 1) / had_rows;
+            int64_t gu = (act_function != MOE_ACT_RELU2_NOGATE ? 2 : 1) * tiles_m * (int64_t) (intermediate_dim / 128);
+            int64_t d = tiles_m * (int64_t) (hidden_dim / 128);
+            return MAX(had, MAX(gu, d)) <= 0xffff;
+        };
+
         // Variant 3: single-launch dynamic step16 (BM_MAX=128, exact MT_EFF in 1..8, balanced 2-tile split)
         // Variant 2: two-launch split [81..hi] -> BM=128 and [lo..80] -> BM=64
         const int bm128_thresh = 80;
         if (v2_var >= 3 && m_tile >= 64 && max_tokens_per_expert >= 128 &&
-            (num_active < 0 || num_active >= 4))
+            (num_active < 0 || num_active >= 4) && v2_tasks_fit(129, count_hi))
         {
             if (launch_v2_range(129, count_lo, count_hi, num_active))
                 return;
         }
         else if (v2_var == 2 && m_tile >= 64 && max_tokens_per_expert >= 128 &&
-                 count_hi > bm128_thresh && (num_active < 0 || num_active >= 4))
+                 count_hi > bm128_thresh && (num_active < 0 || num_active >= 4) &&
+                 v2_tasks_fit(128, count_hi) && v2_tasks_fit(64, MIN(count_hi, bm128_thresh)))
         {
             int hi_lo = MAX(count_lo, bm128_thresh + 1);
             int lo_hi = MIN(count_hi, bm128_thresh);
@@ -576,7 +591,7 @@ void exl3_moe
                 (lo_hi < count_lo || launch_v2_range(64, count_lo, lo_hi, num_active)))
                 return;
         }
-        else
+        else if (v2_tasks_fit(m_tile, count_hi))
         {
             if (launch_v2_range(m_tile, count_lo, count_hi, num_active))
                 return;

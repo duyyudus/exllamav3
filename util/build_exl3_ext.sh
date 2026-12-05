@@ -46,7 +46,9 @@ echo "build $(git rev-parse --short HEAD) (+$(git status --porcelain -- exllamav
      "| ${TOOLKIT:-cuda-12.8.1} tag ${BUILD_TAG:-default} | nvcc $(nvcc --version | grep -oE 'V[0-9]+\.[0-9.]+') | $($CXX --version | head -1)" \
      "| archs $TORCH_CUDA_ARCH_LIST | jobs $MAX_JOBS | $(date +%T)"
 start=$(date +%s); touch build/.stamp
-TEMP=build/temp.linux-x86_64-cpython-312${BUILD_TAG:+-$BUILD_TAG}; LOG=build/build${BUILD_TAG:+-$BUILD_TAG}.log
+# setuptools' own name for the object dir (temp.linux-x86_64-cpython-312): one per interpreter
+PYTAG=$("$PY" -c 'import sys, sysconfig; print(f"{sysconfig.get_platform()}-{sys.implementation.cache_tag}")')
+TEMP=build/temp.$PYTAG${BUILD_TAG:+-$BUILD_TAG}; LOG=build/build${BUILD_TAG:+-$BUILD_TAG}.log
 set +e; "$PY" setup.py build_ext --inplace --build-temp "$TEMP" > $LOG 2>&1; rc=$?; set -e     # progress: tail -f build/build.log
 grep -E "error:|error [A-Z]|Error [0-9]|FAILED:" $LOG | head -20 || true
 so=$(ls -t "$CHECKOUT"/exllamav3_ext*.so 2>/dev/null | head -1 || true)

@@ -140,6 +140,16 @@ __host__ __device__ constexpr int smem_bytes()
     return GEMM_BYTES > EPI_BYTES ? GEMM_BYTES : EPI_BYTES;
 }
 
+// The dynamic-M kernel (DYN_M) is launched with the BM = 128 footprint and runs tiles of 32..112 rows in it
+template <int BITS, bool HALF_K>
+__host__ __device__ constexpr bool dyn_m_smem_fits()
+{
+    constexpr int full = smem_bytes<BITS, HALF_K, 128>();
+    return smem_bytes<BITS, HALF_K, 32>() <= full && smem_bytes<BITS, HALF_K, 48>() <= full &&
+           smem_bytes<BITS, HALF_K, 64>() <= full && smem_bytes<BITS, HALF_K, 80>() <= full &&
+           smem_bytes<BITS, HALF_K, 96>() <= full && smem_bytes<BITS, HALF_K, 112>() <= full;
+}
+
 // -----------------------------------------------------------------------------
 // Low-level PTX helpers
 // -----------------------------------------------------------------------------
@@ -1140,6 +1150,7 @@ template <int BITS, bool HALF_K, int BM, bool DYN_M = false>
 __global__ __launch_bounds__(THREADS, 2)
 void exl3_moe_v2_kernel(EXL3_MOE_KERNEL_ARGS)
 {
+    static_assert(!DYN_M || dyn_m_smem_fits<BITS, HALF_K>(), "a DYN_M tile needs more shared memory than BM = 128");
     extern __shared__ uint8_t shared_raw[];
     __shared__ TaskDesc sh_task;
     __shared__ GemmDesc sh_gd;
