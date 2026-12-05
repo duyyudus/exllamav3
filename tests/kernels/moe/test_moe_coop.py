@@ -36,7 +36,7 @@ class Proj:
 
 def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = False, limit = 0.0,
              H = 256, Hi = 256, I = 256, Ho = 256, H_out = 256, E = 6, topk = 3, bsz = 5,
-             min_e = -1, max_e = -1, shared = None, gu_f32 = False, tol = 3e-3, empty_rows = False):
+             min_e = -1, max_e = -1, shared = None, gu_f32 = False, tol = 3e-3, empty_rows = False, ctr = None):
     gen = torch.Generator().manual_seed(seed)
     gate = Proj(Hi, I, Kg, cb, bias, gen, E, device) if gated else None
     up = Proj(Hi, I, Ku, cb, bias, gen, E, device)
@@ -90,7 +90,8 @@ def run_case(device, seed, Kg, Ku, Kd, cb, act = "silu", gated = True, bias = Fa
     act_out = torch.empty((smax, 1, I), dtype = torch.half, device = device)
     d_out = torch.empty((smax, 1, Ho), dtype = torch.float, device = device)
     out = torch.full((8, H_out), float("nan"), dtype = torch.float, device = device)
-    ctr = torch.zeros((smax * (I // 128) + 8 * (Ho // 128) + 2 * smax + 3,), dtype = torch.int, device = device)
+    if ctr is None:
+        ctr = torch.zeros((smax * (I // 128) + 8 * (Ho // 128) + 2 * smax + 3,), dtype = torch.int, device = device)
     had_g = torch.empty((slots, Hi), dtype = torch.half, device = device); had_u = torch.empty_like(had_g)
     gtabs = gate.tabs if gated else up.tabs
     gK = gate.K if gated else up.K
@@ -277,3 +278,15 @@ def test_empty_rejections(device):
 def test_empty_input_width(device, bias):
     """x of width 0 (H = 0 < Hi): the zero-padded input makes gate/up empty sums, so only the biases remain"""
     run_case(device, 31, 4, 4, 4, 2, H = 0, bias = bias)
+
+
+def test_counter_scratch_shared_by_layouts(device):
+    # The module shares one counter scratch among a device's layers. A split launch (gate/up and down at different
+    # bit widths) leaves the down counters dirty; a fused launch then zeroed only its own counter range and marked
+    # the scratch clean, so a fused layer with longer counters read the split launch's leftovers (wrong sums, or
+    # the fused kernel's 5 s wait limit tripping)
+    shared = torch.zeros((60 * (512 // 128) + 8 * (256 // 128) + 2 * 60 + 3,), dtype = torch.int, device = device)
+    common = dict(H = 256, Hi = 256, Ho = 256, H_out = 256, E = 6, topk = 3, bsz = 5, ctr = shared)
+    run_case(device, 31, 2, 2, 3, 2, I = 512, **common)    # split, long counters
+    run_case(device, 32, 2, 2, 2, 2, I = 256, **common)    # fused, short counters
+    run_case(device, 33, 2, 2, 2, 2, I = 512, **common)    # fused, long counters

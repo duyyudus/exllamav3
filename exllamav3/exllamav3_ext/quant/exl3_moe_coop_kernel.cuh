@@ -32,6 +32,25 @@
 
 namespace exl3_moe_coop_ns {
 
+// Variants 3 to 5 (slice ring, fused persistent launch) are written in sm_80 PTX: cp.async with L2 cache policies,
+// the m16n8k16 MMA, acquire loads, and CUDA-only intrinsics. exl3_moe_coop_launch runs them only on Ampere or later
+// CUDA devices; for older targets and ROCm their bodies (and the helpers above) compile to traps, so these units
+// still build there with the baseline kernels
+#if !defined(USE_ROCM) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    #define MOE_COOP_SM80 1
+#else
+    #define MOE_COOP_SM80 0
+#endif
+
+__device__ __forceinline__ void moe_coop_no_sm80()
+{
+#if defined(USE_ROCM)
+    __builtin_trap();
+#else
+    __trap();
+#endif
+}
+
 constexpr int WK = 16;                          // k-split (warps per block)
 constexpr int WNT = MOE_COOP_WNT;               // adjacent n-tiles per warp
 constexpr int PF = 4;                           // prefetch ring depth
@@ -567,36 +586,83 @@ __host__ __device__ constexpr int smem_a_bytes_ring(int Hi) { return Hi * 2 + ri
 template <int bits, bool HALF = false>
 __host__ __device__ constexpr int smem_b_bytes_ring() { return ring_bytes<bits, HALF>() + smem_part_bytes(); }
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ uint32_t smem_u32(const void* p)
+{
+#if MOE_COOP_SM80
+    return (uint32_t) __cvta_generic_to_shared(p);
+#else
+    moe_coop_no_sm80();
+    return 0;
+#endif
+}
 
 __device__ __forceinline__ void ring_cp_async16(uint32_t dst, const void* src, bool pred, uint64_t policy)
 {
+#if MOE_COOP_SM80
     asm volatile
     (
         "{ .reg .pred p; setp.ne.b32 p, %2, 0;\n"
         "  @p cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %3; }\n"
         :: "r"(dst), "l"(src), "r"((int) pred), "l"(policy) : "memory"
     );
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 __device__ __forceinline__ void ring_cp_async16_nohint(uint32_t dst, const void* src, bool pred)
 {
+#if MOE_COOP_SM80
     asm volatile
     (
         "{ .reg .pred p; setp.ne.b32 p, %2, 0;\n"
         "  @p cp.async.cg.shared.global [%0], [%1], 16; }\n"
         :: "r"(dst), "l"(src), "r"((int) pred) : "memory"
     );
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
-__device__ __forceinline__ void ring_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template <int N> __device__ __forceinline__ void ring_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+__device__ __forceinline__ void ring_commit()
+{
+#if MOE_COOP_SM80
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#else
+    moe_coop_no_sm80();
+#endif
+}
+
+template <int N> __device__ __forceinline__ void ring_wait()
+{
+#if MOE_COOP_SM80
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#else
+    moe_coop_no_sm80();
+#endif
+}
 
 __device__ __forceinline__ uint32_t ring_lds(uint32_t addr)
 {
-    uint32_t v;
+    uint32_t v = 0;
+#if MOE_COOP_SM80
     asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(v) : "r"(addr));
+#else
+    moe_coop_no_sm80();
+#endif
     return v;
+}
+
+// L2 policy for streamed expert weights: read once per call, so they go first
+__device__ __forceinline__ uint64_t ring_policy()
+{
+    uint64_t policy = 0;
+#if MOE_COOP_SM80
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+#else
+    moe_coop_no_sm80();
+#endif
+    return policy;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -610,6 +676,7 @@ __device__ __forceinline__ void mma_wt(const FragB& f0, const FragB& f1, uint32_
 {
     const uint32_t* p0 = reinterpret_cast<const uint32_t*>(&f0);
     const uint32_t* p1 = reinterpret_cast<const uint32_t*>(&f1);
+#if MOE_COOP_SM80
     asm
     (
         "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
@@ -618,6 +685,9 @@ __device__ __forceinline__ void mma_wt(const FragB& f0, const FragB& f1, uint32_
         :  "r"(p0[0]), "r"(p1[0]), "r"(p0[1]), "r"(p1[1]),
            "r"(xa), "r"(xb)
     );
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 template <int bits, int cb, bool WIDE, bool HALF, bool ASH, int V>
@@ -638,6 +708,7 @@ __device__ __forceinline__ void gemv_tile_v3
     uint32_t* __restrict__ ring
 )
 {
+#if MOE_COOP_SM80
     constexpr bool REG = HALF ? false : tile_reg<bits>();
     constexpr int TWORDS = HALF ? 4 * (2 * bits + 1) : 8 * bits;
     constexpr int GWORDS = WNT * TWORDS;
@@ -687,8 +758,7 @@ __device__ __forceinline__ void gemv_tile_v3
     const bool a_cp = !ASH && lane < 2 * nrows;
     const half2* anext = A2 + (a_cp ? (size_t) rows[lane >> 1] * a_stride2 + (lane & 1) * 4 : 0) + (size_t) ks0 * 8;
     const uint32_t ring_w = smem_u32(ring + warp * STG * SW);
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    const uint64_t policy = ring_policy();
 
     // Copies for slice i (running pointers advance one slice per call) into compile-time slot s
     int n_issued = 0;
@@ -829,6 +899,9 @@ __device__ __forceinline__ void gemv_tile_v3
         else       ((half*) C)[idx] = __float2half_rn(sum);
     }
     __syncthreads();
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -867,6 +940,7 @@ template <int N> using v5_ic = std::integral_constant<int, N>;
 template <int cb>
 __device__ __forceinline__ void v5_dq8_h2(uint32_t lo, uint32_t hi, int s0, int s2, FragB& f0, FragB& f1)
 {
+#if MOE_COOP_SM80
     const uint32_t r0 = __funnelshift_r(hi, lo, s0);
     const uint32_t r2 = __funnelshift_r(hi, lo, s2);
     const uint32_t w7 = r0 & 0xffff;
@@ -878,6 +952,9 @@ __device__ __forceinline__ void v5_dq8_h2(uint32_t lo, uint32_t hi, int s0, int 
     const uint32_t w1 = (r2 >> 13) & 0xffff;
     const uint32_t w0 = r2 >> 16;
     exl3_gemv_ns::decode8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 template <int bits, int cb, bool WIDE, bool HALF, bool ASH>
@@ -898,6 +975,7 @@ __device__ __forceinline__ void gemv_tile_v5
     uint32_t* __restrict__ ring
 )
 {
+#if MOE_COOP_SM80
     constexpr bool H2 = HALF && bits == 2;
     constexpr bool REG = !HALF && (bits == 2 || bits == 3 || bits == 4);
     constexpr int TWORDS = HALF ? 4 * (2 * bits + 1) : 8 * bits;    // words per tile
@@ -995,8 +1073,7 @@ __device__ __forceinline__ void gemv_tile_v5
         alim = ok ? myn - sl : 0;
     }
     const uint32_t ring_w = smem_u32(ring + warp * RING_STG * SW);
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(policy));
+    const uint64_t policy = ring_policy();
 
     int n_issued = 0;
     auto issue = [&] (auto qc)          // slices n_issued .. n_issued + SPS - 1 into slots Q * SPS ..
@@ -1190,6 +1267,9 @@ __device__ __forceinline__ void gemv_tile_v5
         else       ((half*) C)[idx] = __float2half_rn(sum);
     }
     __syncthreads();
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 // Ring tile of variant V: gemv_tile_v5 for variant 5 at up to 4 bpw and 2.5 bpw, else gemv_tile_v3. (At 5-8 bpw and
@@ -1649,15 +1729,23 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
 
 __device__ __forceinline__ int ld_acquire(const int* p)
 {
-    int v;
+    int v = 0;
+#if MOE_COOP_SM80
     asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+#else
+    moe_coop_no_sm80();
+#endif
     return v;
 }
 
 __device__ __forceinline__ uint64_t global_ns()
 {
-    uint64_t t;
+    uint64_t t = 0;
+#if MOE_COOP_SM80
     asm volatile("mov.u64 %0, %%globaltimer;\n" : "=l"(t));
+#else
+    moe_coop_no_sm80();
+#endif
     return t;
 }
 
@@ -1669,6 +1757,7 @@ constexpr uint64_t V4_WAIT_LIMIT_NS = 5000000000ull;
 template <int bits, int cb, bool WIDE, bool HALF, int V>
 __device__ __forceinline__ void v4_a_item(const MoeCoopParams& p, int item, uint32_t* smem_dyn, int* sh_flag, int* sh_res, int* sh_rows)
 {
+#if MOE_COOP_SM80
     constexpr int GPC = tile_gpc<WIDE>();
     constexpr int CPB = tile_cpb<WIDE>();
     half* sh_A = (half*) smem_dyn;
@@ -1780,12 +1869,16 @@ __device__ __forceinline__ void v4_a_item(const MoeCoopParams& p, int item, uint
         }
         __syncthreads();
     }
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 template <int bits, int cb, bool WIDE, bool HALF, int AGPC, int V>
 __device__ __forceinline__ void v4_b_item(const MoeCoopParams& p, int item, uint32_t* smem_dyn, int* sh_flag, int* sh_res, int* sh_rows,
                                           int* sh_n_active, float* sh_gate)
 {
+#if MOE_COOP_SM80
     constexpr int GPC = tile_gpc<WIDE>();
     constexpr int CPB = tile_cpb<WIDE>();
     uint32_t* ring = smem_dyn;
@@ -1928,6 +2021,9 @@ __device__ __forceinline__ void v4_b_item(const MoeCoopParams& p, int item, uint
         }
         __syncthreads();
     }
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 template <int bits, bool HALF>
@@ -1940,6 +2036,7 @@ template <int bits, int cb, bool WIDE_A, bool WIDE_B, bool HALF = false, int V =
 __global__ __launch_bounds__(THREADS, 2)
 void exl3_moe_coop_ab_kernel(const MoeCoopParams p)
 {
+#if MOE_COOP_SM80
     extern __shared__ uint32_t smem_dyn[];
     __shared__ int sh_flag;
     __shared__ int sh_res[4];
@@ -1977,6 +2074,9 @@ void exl3_moe_coop_ab_kernel(const MoeCoopParams p)
             return;
         }
     }
+#else
+    moe_coop_no_sm80();
+#endif
 }
 
 }  // namespace exl3_moe_coop_ns

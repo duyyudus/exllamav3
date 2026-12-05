@@ -6,6 +6,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <map>
+#include <mutex>
 #include <cmath>
 
 #include "../util.h"
@@ -79,9 +80,16 @@ static MoeCoopKernel moe_coop_kernel_b(float K_, int cb, bool wide, int v)
     }
 }
 
-// P3b variant 4: whether the last launch on a counter scratch was the fused kernel (scratch shared by all layers
-// of a device; host-side, launches are stream-ordered)
-static std::map<int*, int> moe_coop_fused_state;
+// P3b variant 4: per counter scratch (shared by the layers of a device with the same shapes; host-side, launches
+// are stream-ordered), the counter length (ctr_a_len + ctr_b_len) of the last launch if it was fused, which leaves
+// that layout zero, or 0 after a split launch, whose down stage leaves its counters dirty. A fused launch zeroes
+// the counters and queue first unless the scratch is in exactly its layout: the run table and the queue word sit
+// after the counters, so another length finds them at other offsets
+static std::map<int*, size_t> moe_coop_fused_state;
+
+// Guards the host-side tables below (fused state, smem opt-ins, occupancy). Launches hold the GIL today, but the
+// tables must not depend on it
+static std::mutex moe_coop_tables_mutex;
 
 // P3b variant 4: fused persistent kernel for the rate, or {nullptr, 0}
 static MoeCoopKernel moe_coop_kernel_ab(float K_, int Hi, bool wide_a, bool wide_b, int v)
@@ -183,6 +191,7 @@ static void moe_coop_smem_optin(void* kernel, int smem)
     if (smem <= 44 * 1024) return;
     int dev = 0;
     cuda_check(cudaGetDevice(&dev));
+    std::lock_guard<std::mutex> lock(moe_coop_tables_mutex);
     static std::map<std::pair<void*, int>, int> done;
     auto key = std::make_pair(kernel, dev);
     auto it = done.find(key);
@@ -228,11 +237,13 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
 
     const bool wide_a = moe_coop_pick_wide(p.Hi / 16, slots, device);
     const bool wide_b = moe_coop_pick_wide(p.I / 16, slots, device);
-    const int variant = exl3_moe_coop_get_variant();
-    MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a, variant);
-    MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b, variant);
-    moe_coop_smem_optin(ka.kernel, ka.smem);
-    moe_coop_smem_optin(kb.kernel, kb.smem);
+    int variant = exl3_moe_coop_get_variant();
+#if defined(USE_ROCM)
+    // Variants 3 to 5 are sm_80 PTX (see MOE_COOP_SM80 in exl3_moe_coop_kernel.cuh)
+    variant = 0;
+#else
+    if (variant >= 3 && DevCtx::instance().get_cc(device) < CC_AMPERE) variant = 0;
+#endif
 
     const int base_a = slots * nproj * (p.I / (wide_a ? 128 : MOE_COOP_COLS));
     const int base_b = slots * (p.Ho / (wide_b ? 128 : MOE_COOP_COLS));
@@ -252,24 +263,32 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     {
         moe_coop_smem_optin(kab.kernel, kab.smem);
         // The fused kernel leaves every counter zero; the split kernels leave the down stage's dirty (the next
-        // call's gate/up kernel resets it). Zero the counters and the queue once when switching into the fused form
-        auto it = moe_coop_fused_state.find(p.ctr_a);
-        if (it == moe_coop_fused_state.end() || !it->second)
+        // call's gate/up kernel resets it). Zero the counters and the queue when switching into the fused form,
+        // or from a fused launch with another counter layout on the same scratch
+        const size_t layout = (size_t) (p.ctr_a_len + p.ctr_b_len);
+        int blocks_per_sm = 0;
         {
-            cuda_check(cudaMemsetAsync(p.ctr_a, 0, (size_t) (p.ctr_a_len + p.ctr_b_len) * sizeof(int), stream));
-            cuda_check(cudaMemsetAsync(p.runs + 1, 0, sizeof(int), stream));
-        }
-        moe_coop_fused_state[p.ctr_a] = 1;
-        static std::map<std::pair<void*, int>, int> occ;
-        auto ok = std::make_pair(kab.kernel, device);
-        if (occ.find(ok) == occ.end())
-        {
-            int nb = 0;
-            cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kab.kernel, MOE_COOP_THREADS, kab.smem));
-            occ[ok] = std::max(nb, 1);
+            std::lock_guard<std::mutex> lock(moe_coop_tables_mutex);
+            size_t& state = moe_coop_fused_state[p.ctr_a];
+            if (state != layout)
+            {
+                cuda_check(cudaMemsetAsync(p.ctr_a, 0, layout * sizeof(int), stream));
+                cuda_check(cudaMemsetAsync(p.runs + 1, 0, sizeof(int), stream));
+                state = layout;
+            }
+            static std::map<std::pair<void*, int>, int> occ;
+            auto ok = std::make_pair(kab.kernel, device);
+            auto found = occ.find(ok);
+            if (found == occ.end())
+            {
+                int nb = 0;
+                cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kab.kernel, MOE_COOP_THREADS, kab.smem));
+                found = occ.emplace(ok, std::max(nb, 1)).first;
+            }
+            blocks_per_sm = found->second;
         }
         const int items_max = grid_a + grid_b;
-        const int grid_ab = std::min(items_max, occ[ok] * DevCtx::instance().get_num_sms(device));
+        const int grid_ab = std::min(items_max, blocks_per_sm * DevCtx::instance().get_num_sms(device));
         if (p.a_global)
         {
             const int rot_items = slots * (p.Hi / 128) * nproj;
@@ -280,7 +299,16 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
         cuda_check(cudaPeekAtLastError());
         return;
     }
-    moe_coop_fused_state[p.ctr_a] = 0;
+    {
+        std::lock_guard<std::mutex> lock(moe_coop_tables_mutex);
+        moe_coop_fused_state[p.ctr_a] = 0;
+    }
+
+    // Split launches only: the fused fast path above returns before needing these
+    MoeCoopKernel ka = moe_coop_kernel_a(K_gu, cb, p.Hi, wide_a, variant);
+    MoeCoopKernel kb = moe_coop_kernel_b(K_d, cb, wide_b, variant);
+    moe_coop_smem_optin(ka.kernel, ka.smem);
+    moe_coop_smem_optin(kb.kernel, kb.smem);
 
     if (p.a_global)
     {
