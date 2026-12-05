@@ -143,3 +143,102 @@ def test_slots_are_pinned_and_round_trip(device):
     torch.cuda.synchronize(device)
     assert torch.equal(tensor[:, 0].cpu(), torch.arange(NUM_PAGES, 0, -1, dtype = torch.float16))
     cache.close()
+
+
+class MirroredCacheLayer(FakeCacheLayer):
+    """A paged tensor plus copies that always hold the same pages, as DSA pool replicas do"""
+
+    def __init__(self, tensor, mirrors):
+        super().__init__([tensor, *mirrors])
+        self.groups = [(tensor, list(mirrors))]
+
+    def get_page_groups(self):
+        return self.groups
+
+
+def test_mirrors_are_stored_once_and_restored_to_all(device):
+    # Under local attention every device of a split keeps a replica of each DSA pool, and get_tensors() lists
+    # them all; the tier used to store and copy each page once per replica (five times on five GPUs)
+    tensor = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = device)
+    mirrors = [torch.zeros_like(tensor) for _ in range(2)]
+    layer = MirroredCacheLayer(tensor, mirrors)
+    cache = CPUPageCache([SimpleNamespace(layers = {0: layer})], NUM_PAGES * 4096)
+    plain = CPUPageCache([SimpleNamespace(layers = {0: FakeCacheLayer([tensor])})], NUM_PAGES * 4096)
+    assert cache.slab_size == plain.slab_size
+    assert cache.max_slots == plain.max_slots
+    plain.close()
+
+    for i in range(NUM_PAGES):
+        tensor[i] = i + 1
+        for m in mirrors:
+            m[i] = i + 1
+        cache.store(page(i + 1, i), serial = i + 1)
+    tensor.zero_()
+    for m in mirrors:
+        m.zero_()
+    for i in range(NUM_PAGES):
+        cache.fetch(page(i + 1, i).phash, NUM_PAGES - 1 - i, serial = 100 + i)
+    torch.cuda.synchronize(device)
+    expected = torch.arange(NUM_PAGES, 0, -1, dtype = torch.float16)
+    for t in (tensor, *mirrors):
+        assert torch.equal(t[:, 0].cpu(), expected)
+    cache.close()
+
+
+def two_devices():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    return torch.device("cuda:0"), torch.device("cuda:1")
+
+
+def delay(device, ms = 150):
+    """Hold device's current stream back, so copies queued behind this land late"""
+    with torch.cuda.device(device):
+        torch.cuda._sleep(int(ms * 1e6 * 2))     # cycles at ~2 GHz
+
+
+def test_mirror_restore_waits_for_the_store_on_another_device():
+    # A slot is written by its primary's device and read back by its mirrors' devices: without an event between
+    # them, a restore enqueued right after the store copied the slab to the mirror before the store reached it
+    src, dst = two_devices()
+    tensor = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = src)
+    mirror = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = dst)
+    cache = CPUPageCache([SimpleNamespace(layers = {0: MirroredCacheLayer(tensor, [mirror])})], NUM_PAGES * 4096)
+    tensor[0] = 7
+    mirror[0] = 7
+    torch.cuda.synchronize(src)
+    torch.cuda.synchronize(dst)
+    delay(src)
+    cache.store(page(1, 0), serial = 1)
+    cache.fetch(page(1, 0).phash, 1, serial = 2)
+    torch.cuda.synchronize(src)
+    torch.cuda.synchronize(dst)
+    assert torch.equal(tensor[1].cpu(), torch.full((64,), 7, dtype = torch.float16))
+    assert torch.equal(mirror[1].cpu(), torch.full((64,), 7, dtype = torch.float16))
+    cache.close()
+
+
+def test_recycled_slot_waits_for_mirror_restores_on_other_devices():
+    # The other way round: a slot recycled for a new page was overwritten by the primary's device while a mirror's
+    # device (a slower link, or just busier) was still reading the previous page out of it
+    src, dst = two_devices()
+    tensor = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = src)
+    mirror = torch.zeros((NUM_PAGES, 64), dtype = torch.float16, device = dst)
+    cache = CPUPageCache([SimpleNamespace(layers = {0: MirroredCacheLayer(tensor, [mirror])})], 2 * 4096)
+    assert cache.max_slots == 2
+    for i in (0, 1):
+        tensor[i] = i + 1
+        mirror[i] = i + 1
+        cache.store(page(i + 1, i), serial = i + 1)
+    torch.cuda.synchronize(src)
+    torch.cuda.synchronize(dst)
+    delay(dst)
+    cache.fetch(page(1, 0).phash, 2, serial = 0)    # oldest now: its slot is the next one recycled
+    tensor[3] = 9
+    cache.store(page(3, 3), serial = 3)
+    torch.cuda.synchronize(src)
+    torch.cuda.synchronize(dst)
+    assert page(1, 0).phash not in cache
+    assert torch.equal(mirror[2].cpu(), torch.full((64,), 1, dtype = torch.float16))
+    assert torch.equal(tensor[2].cpu(), torch.full((64,), 1, dtype = torch.float16))
+    cache.close()

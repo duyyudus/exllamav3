@@ -25,7 +25,9 @@ class CPUPageCache:
     All transfers are enqueued on each cache tensor's current stream. Pushes are therefore ordered before
     anything that could overwrite the dying page, restores are ordered before any kernel that could read the
     restored page, and slot recycling is race-free because a given byte range of a slot only ever moves over the
-    stream of its fixed segment device.
+    stream of its fixed segment device. Mirrors (see CacheLayer.get_page_groups) are the exception: their bytes
+    are written on the primary's device and read on the mirrors' devices, so those streams are ordered with
+    events, in both directions (a restore waits for the store, a recycled slot for the restores reading it).
 
     Eviction mirrors the GPU tier's policy: orphaned chains first, then whole trees, least recently used root
     first, pruned tail-first. A chain whose parent page is still live in the GPU page table counts as rooted.
@@ -84,10 +86,17 @@ class CPUPageCache:
         # is the contiguous slice tensor[page_index]. TP caches have no entry here, since their tensors live in
         # the workers and the ranks hold the host buffers themselves.
         self.segments = []
+        # Per segment, the tensors on other devices that always hold the same pages as its tensor (DSA pool
+        # replicas under local attention, see CacheLayer.get_page_groups): not stored, written on every restore
+        self.segment_mirrors = []
         offset = 0
         for cache in local_caches:
             for layer in cache.layers.values():
-                for t in layer.get_tensors():
+                if hasattr(layer, "get_page_groups"):
+                    groups = layer.get_page_groups()
+                else:
+                    groups = [(t, []) for t in layer.get_tensors()]
+                for t, mirrors in groups:
                     if t is None:
                         continue
                     assert t.device.type == "cuda", \
@@ -95,6 +104,7 @@ class CPUPageCache:
                     page_shape = tuple(t.shape[1:])
                     nbytes = t[0].numel() * t.element_size()
                     self.segments.append((t, offset, page_shape, t.dtype))
+                    self.segment_mirrors.append([m for m in mirrors if m is not None])
                     offset = _align(offset + nbytes, 256)
 
         # Size of this process's half of a slot, which is what a slab has to hold
@@ -116,7 +126,19 @@ class CPUPageCache:
 
         self.pagetable = None
         self.disk_tier = None
-        self._devices = sorted({t.device for t, _, _, _ in self.segments}, key = str)
+        # Every device a slot's bytes are copied to or from: restores also write the mirrors
+        self._devices = sorted(
+            {t.device for t, _, _, _ in self.segments} | {m.device for ms in self.segment_mirrors for m in ms},
+            key = str
+        )
+        # Devices that write mirrored bytes into a slot (stores) and that read them out of it (mirror restores),
+        # with per slot the events after the last of each: slot -> {device: event}
+        self._mirror_sources = sorted(
+            {t.device for (t, _, _, _), ms in zip(self.segments, self.segment_mirrors) if ms}, key = str
+        )
+        self._mirror_targets = sorted({m.device for ms in self.segment_mirrors for m in ms}, key = str)
+        self._mirror_writes = {}
+        self._mirror_reads = {}
 
         # phash -> {slot, prev_hash, access_serial, tokens, pending (Event of a promotion in flight, else
         # None), failed (a promotion that found no readable file)}
@@ -311,8 +333,18 @@ class CPUPageCache:
             self.metrics["dedup_hits"] += 1
             return
         slot = self._new_slot(protect)
+        if self._mirror_sources:
+            # Restores of the slot's previous tenant may still be reading it on the mirrors' devices
+            reads = self._mirror_reads.pop(slot, None)
+            if reads:
+                for dev in self._mirror_sources:
+                    stream = torch.cuda.current_stream(dev)
+                    for ev in reads.values():
+                        stream.wait_event(ev)
         for v, (t, _, _, _) in zip(self.slot_views[slot] if self.segments else (), self.segments):
             v.copy_(t[page.page_index], non_blocking = True)
+        if self._mirror_sources:
+            self._mirror_writes[slot] = self._record(self._mirror_sources)
         if self.tp:
             # Each rank copies its own shard of the page
             for m, ids in self.tp_groups:
@@ -331,6 +363,17 @@ class CPUPageCache:
             self.slot_events[slot] = events
             # Write-through: the writer waits for the copies above before it reads the slab
             self.disk_tier.write_page(page.phash, page.prev_hash, tokens, slot, events, page.persistable)
+
+
+    @staticmethod
+    def _record(devices) -> dict:
+        """{device: event recorded on the current stream of device}"""
+        events = {}
+        for dev in devices:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(dev))
+            events[dev] = ev
+        return events
 
 
     def _copy_events(self) -> list:
@@ -375,8 +418,12 @@ class CPUPageCache:
             e["pending"].set()
 
         # The slot's previous tenant may still have copies in flight on the streams (a restore of it enqueued
-        # by an earlier allocation, or its own store); the reader waits for them before writing the slab
+        # by an earlier allocation, or its own store); the reader waits for them before writing the slab. Those
+        # cover the mirror restores too (slot_events span every device), and the promoted bytes are written from
+        # the host before fetch() can read them, so the slot's mirror events have nothing left to order
         disk.submit_promotion(phash, slot, done, self.slot_events.pop(slot, []))
+        self._mirror_writes.pop(slot, None)
+        self._mirror_reads.pop(slot, None)
         self.metrics["promotions"] += 1
         return e
 
@@ -417,8 +464,22 @@ class CPUPageCache:
                 self._drop_failed(phash, e)
                 return None
         e["access_serial"] = serial
-        for v, (t, _, _, _) in zip(self.slot_views[e["slot"]] if self.segments else (), self.segments):
+        slot = e["slot"]
+        views = self.slot_views[slot] if self.segments else ()
+        # A mirror is restored on its own device from bytes the store wrote on the primary's: wait for that copy
+        writes = self._mirror_writes.get(slot)
+        waited = set()
+        for v, (t, _, _, _), mirrors in zip(views, self.segments, self.segment_mirrors):
             t[page_index].copy_(v, non_blocking = True)
+            for m in mirrors:
+                if writes and (m.device, t.device) not in waited:
+                    ev = writes.get(t.device)
+                    if ev is not None:
+                        torch.cuda.current_stream(m.device).wait_event(ev)
+                    waited.add((m.device, t.device))
+                m[page_index].copy_(v, non_blocking = True)
+        if self._mirror_targets:
+            self._mirror_reads.setdefault(slot, {}).update(self._record(self._mirror_targets))
         for m, ids in self.tp_groups:
             m.tp_cpu_cache_fetch(ids, e["slot"], page_index)
         if self.disk_tier is not None:
@@ -436,6 +497,9 @@ class CPUPageCache:
             self.arena.close()
             self.arena = None
         self.segments = []
+        self.segment_mirrors = []
+        self._mirror_writes = {}
+        self._mirror_reads = {}
         self.entries = {}
         self.free_slots.clear()
         self.slot_events = {}

@@ -77,6 +77,14 @@ class CacheLayer(ABC):
     def get_tensors(self):
         pass
 
+    def get_page_groups(self):
+        """
+        The page-major tensors as the CPU page tier keeps them: (tensor, mirrors) pairs, mirrors being copies of
+        tensor on other devices that always hold the same pages. The tier stores a page of tensor only, and a
+        restore writes it to tensor and to every mirror.
+        """
+        return [(t, []) for t in self.get_tensors()]
+
     @abstractmethod
     def storage_size(self):
         pass

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
+import threading
 import torch
 from ..constants import PAGE_SIZE
 from .cache import Cache, CacheLayer
@@ -133,9 +134,11 @@ class CacheLayer_dsa(CacheLayer):
         device = torch.device(device)
         if device == self.device:
             return
-        self.replica_refs[device] = self.replica_refs.get(device, 0) + 1
+        # Allocated before it is counted: a load that runs out of memory here (autosplit tries the next
+        # device) must not leave a reader counted that never loaded, or the replica outlives its readers
         if device not in self.replicas and self.device is not None:
             self.replicas[device] = DSAReplica(self, device)
+        self.replica_refs[device] = self.replica_refs.get(device, 0) + 1
 
     def drop_replica(self, device: torch.device):
         device = torch.device(device)
@@ -197,6 +200,13 @@ class CacheLayer_dsa(CacheLayer):
     def get_tensors(self):
         own = [t for t in [self.pool_c, self.pool_q, self.pool_s, self.pool_r, self.pool_idx] if t is not None]
         return own + [t for r in self.replicas.values() for t in r.get_tensors()]
+
+    def get_page_groups(self):
+        """The replicas hold the same pages as the pools: the CPU tier stores each page once and restores it to
+        the pools and every replica (with attention on every device of a five-GPU split, five copies otherwise)"""
+        own = [t for t in [self.pool_c, self.pool_q, self.pool_s, self.pool_r, self.pool_idx] if t is not None]
+        replicas = [r.get_tensors() for r in self.replicas.values()]
+        return [(t, [r[i] for r in replicas]) for i, t in enumerate(own)]
 
     def storage_size(self):
         rows = self.num_pages * self.epp
@@ -393,13 +403,22 @@ class DSAReplica:
 # Local attention moves rows, selections and candidate masks between devices through pinned host memory: the
 # download on a side stream of the source device, ordered behind the event of the write that produced them (not
 # behind whatever that device queued since), the upload on the reading device's own stream. A peer copy without
-# P2P would instead run on the source device's stream behind a barrier with the destination's
+# P2P would instead run on the source device's stream behind a barrier with the destination's.
+#
+# One side stream per (source, destination) pair: under the prefill pipeline the readers on different devices run
+# in their own threads, each on its own chunk, and on a stream shared by all of them a reader's copy of chunk k
+# queued behind another reader's wait for the write of chunk k + 1
 _side_streams = {}
+_side_streams_lock = threading.Lock()
 
-def _side_stream(device: torch.device) -> torch.cuda.Stream:
-    s = _side_streams.get(device)
+def _side_stream(src: torch.device, dst: torch.device) -> torch.cuda.Stream:
+    key = (torch.device(src), torch.device(dst))
+    s = _side_streams.get(key)
     if s is None:
-        s = _side_streams[device] = torch.cuda.Stream(device)
+        with _side_streams_lock:
+            s = _side_streams.get(key)
+            if s is None:
+                s = _side_streams[key] = torch.cuda.Stream(key[0])
     return s
 
 
@@ -412,7 +431,7 @@ def mark_written(device: torch.device) -> torch.cuda.Event:
 
 def pull_tensor(t: torch.Tensor, written: torch.cuda.Event, device: torch.device) -> torch.Tensor:
     """Copy of t on device, through pinned host memory (see above)"""
-    side = _side_stream(t.device)
+    side = _side_stream(t.device, device)
     with torch.cuda.stream(side):
         side.wait_event(written)
         t.record_stream(side)
@@ -430,7 +449,7 @@ def pull_rows(primary: CacheLayer_dsa, replica: DSAReplica, src_rows: torch.Tens
               dst_rows: torch.Tensor):
     """Copy pool rows src_rows (flat, on the primary's device) into the replica at dst_rows (same rows, on the
     replica's device)"""
-    side = _side_stream(primary.device)
+    side = _side_stream(primary.device, replica.device)
     pairs = list(zip(primary.get_tensors()[:len(replica.get_tensors())], replica.get_tensors()))
     with torch.cuda.stream(side):
         side.wait_event(written)

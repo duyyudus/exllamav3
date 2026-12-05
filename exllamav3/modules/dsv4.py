@@ -676,8 +676,17 @@ class DSV4Attention(Module):
         # (During conversion the owner is already unloaded and its pool arrives through the preserved params)
         if self.kv_owner is not None and self.kv_owner.device is not None and \
             torch.device(self.kv_owner.device) != torch.device(device) and self.split_local:
-            for cl in self.kv_owner.cache_layers:
-                cl.add_replica(device)
+            added = []
+            try:
+                for cl in self.kv_owner.cache_layers:
+                    cl.add_replica(device)
+                    added.append(cl)
+            except BaseException:
+                # Out of memory part way (autosplit then tries the next device): unload() would not know to
+                # drop the replicas already added, as _replica_device is set only once all of them are
+                for cl in added:
+                    cl.drop_replica(device)
+                raise
             self._replica_device = torch.device(device)
         elif self.kv_owner is not None and self.kv_owner.device is not None and \
             torch.device(self.kv_owner.device) != torch.device(device):
