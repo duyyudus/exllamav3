@@ -452,7 +452,7 @@ void exl3_moe
     int smem_max = DevCtx::instance().get_smem_request(device);
 
 #if !defined(USE_ROCM)
-    // Fast persistent slot-machine prefill MoE kernel (v2): Ampere+, mul1, uniform {2.5, 3, 4, 5} bpw.
+    // Fast persistent slot-machine prefill MoE kernel (v2): Ampere+, mul1, uniform {2, 2.5, 3, 4, 5} bpw.
     // Variant 1 = BM <= 64 only; Variant 2 = split [count_lo..count_hi] into BM=128 ([81..hi]) + BM=64 ([lo..80])
     // when m_tile >= 64 and multi-expert (halves B dequant & B global traffic for heavy experts!).
     const int v2_var = exl3_moe_get_variant();
@@ -460,7 +460,7 @@ void exl3_moe
         cc >= CC_AMPERE &&
         cb_idx == 1 &&
         K > 0 &&
-        ((half_k && K == 2) || (!half_k && (K == 3 || K == 4 || K == 5))) &&
+        ((half_k && K == 2) || (!half_k && (K == 2 || K == 3 || K == 4 || K == 5))) &&
         (hidden_dim % 128 == 0) && (intermediate_dim % 128 == 0) &&
         hidden_dim >= 128 && intermediate_dim >= 128 &&
         temp_state_g.is_contiguous() && temp_state_u.is_contiguous() &&
@@ -469,6 +469,7 @@ void exl3_moe
     {
         auto lookup_v2 = [&](int bm_req) -> MoeV2Kernel {
             if (half_k)      return exl3_moe_v2_kernel_h2(bm_req);
+            else if (K == 2) return exl3_moe_v2_kernel_k2(bm_req);
             else if (K == 3) return exl3_moe_v2_kernel_k3(bm_req);
             else if (K == 4) return exl3_moe_v2_kernel_k4(bm_req);
             else if (K == 5) return exl3_moe_v2_kernel_k5(bm_req);

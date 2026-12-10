@@ -17,6 +17,7 @@ struct MoeV2Kernel
 #define EXL3_MOE_V2_DECL(TAG) \
     MoeV2Kernel exl3_moe_v2_kernel_##TAG(int bm);
 
+EXL3_MOE_V2_DECL(k2)
 EXL3_MOE_V2_DECL(h2)
 EXL3_MOE_V2_DECL(k3)
 EXL3_MOE_V2_DECL(k4)

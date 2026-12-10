@@ -19,7 +19,7 @@
 // =============================================================================
 //
 // Targets CUDA Ampere+ (sm_86, sm_89, sm_120), mul1 codebook (cb = 2), uniform
-// bitrates {2.5, 3, 4, 5}, H % 128 == 0, I % 128 == 0.
+// bitrates {2, 2.5, 3, 4, 5}, H % 128 == 0, I % 128 == 0.
 //
 // Key architectural changes vs baseline exl3_moe_kernel:
 //  1. 256 threads/block (8 warps: 1x8 M x N), 2+ blocks/SM, ZERO sub_k split or
@@ -334,6 +334,14 @@ struct DqPlan
             s1 = s0 + 2;
             a1 = b1 = 0;
         }
+        else if constexpr (!HALF_K && BITS == 2)
+        {
+            // 2-bit (dq8_aligned_2bits): 16 uint32 words/block, 2 loads/lane, s0 in {0, 16}
+            b0 = lane >> 1;
+            a0 = (b0 + 15) & 15;
+            s0 = ((lane & 1) ^ 1) << 4;
+            a1 = b1 = s1 = 0;
+        }
         else if constexpr (!HALF_K && BITS == 3)
         {
             // 3-bit: 24 uint32 words/block, 2 loads/lane, s0 in {0, 8, 16, 24}
@@ -395,6 +403,20 @@ struct DqPlan
             w2 = (r2 >> 11) & 0xffffu;
             w1 = (r2 >> 13) & 0xffffu;
             w0 = r2 >> 16;
+        }
+        else if constexpr (!HALF_K && BITS == 2)
+        {
+            uint32_t a = shb[a0];
+            uint32_t b = shb[b0];
+            uint32_t r = __funnelshift_r(b, a, s0);
+            w7 = r & 0xffffu;
+            BFE16_IMM(w6, r, 2);
+            BFE16_IMM(w5, r, 4);
+            BFE16_IMM(w4, r, 6);
+            BFE16_IMM(w3, r, 8);
+            BFE16_IMM(w2, r, 10);
+            BFE16_IMM(w1, r, 12);
+            BFE16_IMM(w0, r, 14);
         }
         else if constexpr (!HALF_K && BITS == 3)
         {
