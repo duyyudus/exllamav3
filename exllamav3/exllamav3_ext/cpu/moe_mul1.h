@@ -121,6 +121,9 @@ void exl3_moe_cpu_stage_experts
 void exl3_moe_cpu_set_prof(bool enabled);
 // Wake helpers before the GPU payload arrives; no work or completion barrier.
 void exl3_moe_cpu_pool_prime(int threads);
+// Signal idle helpers to skip their spin window and park immediately (another component is
+// taking the pinned cores). Safe to call outside g_pool_mutex; cleared on next prime()/run().
+void exl3_moe_cpu_pool_park();
 int64_t exl3_moe_cpu_pool_stress(int threads, int iters, int small, int spin);   // test hook
 // Pool topology for host placement: physical-core-first encoded LP order and the physical core
 // count; empty when EXL3_MOE_CPU_PIN=0.

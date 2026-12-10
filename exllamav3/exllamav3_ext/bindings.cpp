@@ -208,6 +208,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
           py::arg("group") = 0, py::arg("planar") = 0);
     m.def("exl3_moe_cpu_set_memops", &exl3_moe_cpu_set_memops, "exl3_moe_cpu_set_memops");
+    m.def("exl3_moe_cpu_pass_wake", &exl3_moe_cpu_pass_wake, "exl3_moe_cpu_pass_wake");
+    m.def("exl3_moe_cpu_pass_park", &exl3_moe_cpu_pass_park, "exl3_moe_cpu_pass_park");
     m.def("exl3_moe_cpu_set_prof", &exl3_moe_cpu_set_prof, "exl3_moe_cpu_set_prof");
     m.def("exl3_moe_cpu_pool_stress", &exl3_moe_cpu_pool_stress, "exl3_moe_cpu_pool_stress");
     m.def("exl3_moe_cpu_core_order", &exl3_moe_cpu_core_order, "exl3_moe_cpu_core_order");

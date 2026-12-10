@@ -180,6 +180,7 @@ class MiMoV2MTPModel(Qwen3_5MTPModel):
         deeper head at the same position from the same inputs, so their caches stay complete"""
         if params is None:
             params = {}
+        self._activate_moe_cpu_pass(park_others = True)
         bsz = input_ids.shape[0]
         step = params.get("draft_step", 0)
         depth = min(step, self.num_depths - 1)
@@ -206,6 +207,7 @@ class MiMoV2MTPModel(Qwen3_5MTPModel):
         states, shifted by one)"""
         if params is None:
             params = {}
+        self._activate_moe_cpu_pass(park_others = False)
         x = self.prepare_inputs(input_ids, params)
         hidden = params["target_hidden"]
         for k in range(self.num_depths):

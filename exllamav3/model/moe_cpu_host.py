@@ -1004,6 +1004,7 @@ class MoeCpuHost:
         self.live_layers = 0
         self.acked = 0
         self.started = False
+        self._parked = False
         self.shm = None
         self.proc = None
         self.conn = None
@@ -1427,7 +1428,15 @@ class MoeCpuHost:
             return
         if self.v_abort[0]:
             raise RuntimeError("CPU MoE worker timed out (abort flag set)")
-        self.v_pass_wake[0] += 1
+        self._parked = False
+        ext.exl3_moe_cpu_pass_wake(self.base_ptr)
+
+    def park(self):
+        """Signal an idle worker to drop its spin window and park immediately so another
+        component's worker can use the pinned cores uncontested."""
+        if self.started and self.shm is not None:
+            self._parked = True
+            ext.exl3_moe_cpu_pass_park(self.base_ptr)
 
     def submit(self, layer_idx, y, selected_experts, routing_weights):
         """
@@ -1502,6 +1511,8 @@ class MoeCpuHost:
         back to the copy path). selected_experts must hold RAW router ids here; translation
         (dynamic map or static tail offset) happens inside the kernel.
         """
+        if self._parked:
+            self.begin_pass()
         rows = y.shape[0]
         spec = self.specs[layer_idx]
         if rows > self.cap_rows or not (y.is_contiguous() and routing_weights.is_contiguous()):
@@ -1557,6 +1568,8 @@ class MoeCpuHost:
         worker's next compute could overwrite a slot output the deferred readback had not
         fetched yet. Caller holds device guard.
         """
+        if self._parked:
+            self.begin_pass()
         rows = y.shape[0]
         h_ = y.shape[1]
         hi = spec["hi"]
@@ -2525,6 +2538,7 @@ class MoeCpuHost:
             try:
                 if self.started and self.shm is not None:
                     self.v_quit[0] = 1
+                    ext.exl3_moe_cpu_pass_wake(self.base_ptr)
                     # The child's main thread serves the pipe at runtime (expert installs);
                     # the flag stops its compute thread, the message unblocks the recv loop
                     if self.conn is not None:
@@ -2611,4 +2625,5 @@ class MoeCpuHost:
                 pass
             self.shm = None
         self.started = False
+        self._parked = False
         self.by_key = {}

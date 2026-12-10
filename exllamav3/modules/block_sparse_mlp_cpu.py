@@ -78,37 +78,43 @@ def _expert_stats_load(config, num_experts):
 def save_expert_stats(infer_params):
     """Write every split module's decayed selection counts (in checkpoint expert order, undoing
     the load-time permutation) so the next load of this model starts from the hot/cold ranking
-    instead of the arbitrary head/tail split. A session too short to have routed a meaningful
-    sample keeps the file's previous entries (it must not overwrite a settled profile); the
-    counts themselves are decayed, so the threshold is in decode steps, not hits"""
+    instead of the arbitrary head/tail split. Grouped by (model_dir, num_experts) so components
+    with a different expert count (e.g. an MTP head) save and reload their own profile alongside
+    the main model. A session too short to have routed a meaningful sample keeps the file's
+    previous entries (it must not overwrite a settled profile); the counts themselves are
+    decayed, so the threshold is in decode steps, not hits"""
     import json, tempfile
     reg = getattr(infer_params, "moe_cpu_swap_modules", None)
     if not reg or reg[0]._split_step_count < _STATS_MIN_STEPS:
         return
-    config, E = reg[0].config, reg[0].num_experts
-    layers = _expert_stats_load(config, E)
+    groups = {}
     for m in reg:
         if m._split_hist is None or getattr(m, "tid2eid_key", None):
             continue
         hist = m._split_hist.tolist()
-        if m.num_experts != E or sum(hist) <= 0.0:
+        if sum(hist) <= 0.0:
             continue
+        key = (os.path.abspath(m.config.directory), m.num_experts)
+        if key not in groups:
+            groups[key] = (m.config, m.num_experts, _expert_stats_load(m.config, m.num_experts))
+        _, E, layers = groups[key]
         perm = m._split_perm or list(range(E))
         counts = [0.0] * E
         for r, c in enumerate(hist):
             counts[perm[r]] = c
         layers[m.key] = counts
-    if not layers:
-        return
-    path = _expert_stats_path(config, E)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok = True)
-        fd, tmp = tempfile.mkstemp(dir = os.path.dirname(path), suffix = ".tmp")
-        with os.fdopen(fd, "w") as f:
-            json.dump({"model_dir": os.path.abspath(config.directory), "layers": layers}, f)
-        os.replace(tmp, path)
-    except OSError as e:
-        print(f" !! expert stats not saved ({path}): {e}")
+    for config, E, layers in groups.values():
+        if not layers:
+            continue
+        path = _expert_stats_path(config, E)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok = True)
+            fd, tmp = tempfile.mkstemp(dir = os.path.dirname(path), suffix = ".tmp")
+            with os.fdopen(fd, "w") as f:
+                json.dump({"model_dir": os.path.abspath(config.directory), "layers": layers}, f)
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f" !! expert stats not saved ({path}): {e}")
 
 
 @torch.inference_mode()
@@ -471,8 +477,12 @@ class BlockSparseMLP_CPU:
         ip = self.config.infer_params
         # Registration shrinks the module to its GPU slice, then the normal load below loads
         # that slice. infer_params.moe_cpu_split is authoritative (the EXL3_MOE_CPU_SPLIT env
-        # is its construction-time default)
-        split_k = int(getattr(ip, "moe_cpu_split", 0))
+        # is its construction-time default); non-text components (e.g. MTP head) may override
+        # via draft_moe_cpu_split (None inherits moe_cpu_split)
+        comp = getattr(ip, "moe_cpu_component", "text")
+        draft_split = getattr(ip, "draft_moe_cpu_split", None)
+        split_k = int(getattr(ip, "moe_cpu_split", 0)) if (comp == "text" or draft_split is None) \
+            else int(draft_split)
         if split_k:
             assert not getattr(ip, "moe_cpu_offload", 0) and not getattr(ip, "draft_moe_cpu_offload", 0), \
                 "moe_cpu_split and moe_cpu_offload are mutually exclusive: the split offloads " \
@@ -553,7 +563,9 @@ class BlockSparseMLP_CPU:
             if self._split_map is not None:
                 reg = getattr(self.config.infer_params, "moe_cpu_swap_modules", None)
                 if reg is not None and self in reg:
-                    if reg[0] is self:
+                    # Save before removing the first module of any (model, expert-count) group
+                    # so MTP stats persist even if the draft model unloads before the main model
+                    if reg[0] is self or all(m is self or m.num_experts != self.num_experts for m in reg[:reg.index(self)]):
                         save_expert_stats(self.config.infer_params)
                     reg.remove(self)
                 self._split_map = None

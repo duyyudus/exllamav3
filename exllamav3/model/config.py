@@ -51,6 +51,10 @@ class InferParams:
         # CPU GEMMs overlap each layer's own GPU expert compute. Mutually exclusive with
         # moe_cpu_offload. Layer-split mode only; requires mul1-codebook experts
         self.moe_cpu_split = int(os.environ.get("EXL3_MOE_CPU_SPLIT", 0))
+        # Per-component override for draft / MTP heads sharing this config; None inherits
+        # moe_cpu_split, 0 keeps the draft/MTP experts on GPU
+        draft_split_env = os.environ.get("EXL3_DRAFT_MOE_CPU_SPLIT")
+        self.draft_moe_cpu_split = int(draft_split_env) if draft_split_env is not None else None
         # Pinned expert arena for the CPU worker: the worker's expert weights live in
         # shared chunks the parent maps and page-locks, so streamed prefill DMAs expert blocks
         # straight out of the arena and the per-layer split can promote experts into spare GPU

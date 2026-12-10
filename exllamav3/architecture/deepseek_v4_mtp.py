@@ -283,6 +283,7 @@ class DeepseekV4MTPModel(Model):
         """Draft-block forward: seed token per row -> [seed, noise x (block-1)] -> input
         layer (embed + stream expand) -> blocks -> hc_head collapse -> norm. Returns the
         normed state (bsz, block, hidden) fp16 for sample_from_state."""
+        self._activate_moe_cpu_pass(park_others = True)
         x = self.prepare_inputs(input_ids, params)
         params["dspark_seed_ids"] = input_ids
         for i, m in enumerate(self.modules[:self.fwd_end_idx]):

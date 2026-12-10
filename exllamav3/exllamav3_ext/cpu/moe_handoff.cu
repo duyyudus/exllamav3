@@ -13,7 +13,12 @@
 #include "../ptx.cuh"
 
 #ifdef __linux__
+#include <climits>
 #include <dlfcn.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #else
 #include <intrin.h>
 #include <windows.h>
@@ -346,7 +351,41 @@ inline void store_release_flag(uint32_t* p, const MoeJob& job)
 
 inline size_t align64(size_t x) { return (x + 63) & ~size_t(63); }
 
+inline void wait_parked_u32(uint32_t* pass_wake, uint32_t expected_wake)
+{
+#ifdef __linux__
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 10000000L; // 10 ms safety-net timeout if woken without pass_wake
+    syscall(SYS_futex, pass_wake, FUTEX_WAIT, expected_wake, &ts, nullptr, 0);
+#else
+    (void) pass_wake;
+    (void) expected_wake;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+}
+
 } // namespace
+
+void exl3_moe_cpu_pass_wake(uintptr_t shm_base)
+{
+    uint8_t* base = reinterpret_cast<uint8_t*>(shm_base);
+    uint32_t* pass_wake = reinterpret_cast<uint32_t*>(base + 64);
+    uint32_t* pass_park = reinterpret_cast<uint32_t*>(base + 68);
+    store_release_u32(pass_park, 0);
+    uint32_t next = load_acquire_u32(pass_wake) + 1;
+    store_release_u32(pass_wake, next);
+#ifdef __linux__
+    syscall(SYS_futex, pass_wake, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+#endif
+}
+
+void exl3_moe_cpu_pass_park(uintptr_t shm_base)
+{
+    uint8_t* base = reinterpret_cast<uint8_t*>(shm_base);
+    uint32_t* pass_park = reinterpret_cast<uint32_t*>(base + 68);
+    store_release_u32(pass_park, 1);
+}
 
 void exl3_moe_cpu_worker_run
 (
@@ -368,6 +407,7 @@ void exl3_moe_cpu_worker_run
     uint8_t* base = reinterpret_cast<uint8_t*>(shm_base);
     uint32_t* quit = reinterpret_cast<uint32_t*>(base + 0);
     uint32_t* pass_wake = reinterpret_cast<uint32_t*>(base + 64);
+    uint32_t* pass_park = reinterpret_cast<uint32_t*>(base + 68);
     uint32_t* ready = reinterpret_cast<uint32_t*>(base + 192);
     uint32_t* jobs_tail = reinterpret_cast<uint32_t*>(base + 256);
     uint32_t* jobs_head = reinterpret_cast<uint32_t*>(base + 320);
@@ -399,6 +439,13 @@ void exl3_moe_cpu_worker_run
             if (wake != s_last_wake) { s_last_wake = wake; s_idle = 0; }
             if (load_acquire_u32(stage_tail) == shead)
             {
+                if (load_acquire_u32(pass_park))
+                {
+                    if (load_acquire_u32(stage_tail) == shead && !load_acquire_u32(quit))
+                        wait_parked_u32(pass_wake, s_last_wake);
+                    s_idle = 65536 + 1;
+                    continue;
+                }
                 if (++s_idle < 65536) { cpu_pause_(); continue; }
                 {
                     // Nap length by time idle, so the wake penalty stays a small fraction of any gap: a decode step
@@ -468,11 +515,20 @@ void exl3_moe_cpu_worker_run
         {
             last_wake = wake;
             idle = 0;
-            if (prime_pool) exl3_moe_cpu_pool_prime((int) threads);
+            if (!load_acquire_u32(pass_park) && prime_pool)
+                exl3_moe_cpu_pool_prime((int) threads);
         }
 
         if (load_acquire_u32(jobs_tail) == head)
         {
+            if (load_acquire_u32(pass_park))
+            {
+                exl3_moe_cpu_pool_park();
+                if (load_acquire_u32(jobs_tail) == head && !load_acquire_u32(quit))
+                    wait_parked_u32(pass_wake, last_wake);
+                idle = 65536 + 1;
+                continue;
+            }
             // Spin hard in-pass (jobs arrive within microseconds of the GPU reaching the layer),
             // back off to two-tier naps (100us for first ~50ms, then 10ms between prompts)
             if (++idle < 65536) { cpu_pause_(); continue; }

@@ -14,6 +14,7 @@
 //   [ctrl block]
 //     u32 quit          @ 0    parent -> child: exit the worker loop
 //     u32 pass_wake     @ 64   parent bumps at the start of every forward pass: child spins hard
+//     u32 pass_park     @ 68   parent sets while another component runs: idle child parks immediately
 //     u32 abort         @ 128  set by the GPU wait kernel on timeout; parent checks per pass
 //     u32 ready         @ 192  child -> parent: worker loop entered, layers loaded
 //     u32 jobs_tail     @ 256  parent producer index (job ring)
@@ -127,6 +128,8 @@ void exl3_moe_split_collect_fused
     uintptr_t done_flag, int64_t seq, uintptr_t consumed_flag, uintptr_t abort_flag
 );
 void exl3_moe_cpu_set_memops(bool enabled);
+void exl3_moe_cpu_pass_wake(uintptr_t shm_base);
+void exl3_moe_cpu_pass_park(uintptr_t shm_base);
 
 // Child worker loop: consumes jobs until quit is set. Layer indices in job descriptors refer to
 // the registration order of exl3_moe_cpu_make_layer calls made in this (child) process.

@@ -23,8 +23,12 @@
 #include <vector>
 
 #ifdef __linux__
+#include <climits>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #else
 // min/max macro suppression is handled globally (-DNOMINMAX in setup.py): this TU uses
 // std::min/max/clamp throughout
@@ -2973,13 +2977,32 @@ struct Pool
     // Workers at or above this index exit (see ensure); checked only while idle
     std::atomic<int> limit{0};
     std::atomic<int> live{0};
+    // Futex sleep/wake state (Linux) and immediate-park flag (cross-component handoff): helpers
+    // drop into FUTEX_WAIT_PRIVATE instead of periodic 100 us sleeps, so an idle worker never
+    // preempts another component's compute pool pinned to the same cores
+    alignas(64) std::atomic<uint32_t> wake_seq{0};
+    alignas(64) std::atomic<uint32_t> sleeping{0};
+    alignas(64) std::atomic<uint32_t> park_req{0};
+
+    void wake_helpers()
+    {
+#ifdef __linux__
+        if (sleeping.load(std::memory_order_seq_cst) > 0)
+        {
+            wake_seq.fetch_add(1, std::memory_order_release);
+            syscall(SYS_futex, reinterpret_cast<uint32_t*>(&wake_seq),
+                    FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+        }
+#else
+        WakeByAddressAll(&dispatch);
+#endif
+    }
 
     // seen: the dispatch word at spawn time, which belongs to a run that already completed
     void worker_loop(int idx, uint64_t seen)
     {
         pin_self(idx);
         int idle = 0;
-        std::chrono::steady_clock::time_point idle_since{};
         while (true) {
             const uint64_t g = dispatch.load(std::memory_order_acquire);
             if (g == seen)
@@ -2989,25 +3012,29 @@ struct Pool
                     live.fetch_sub(1, std::memory_order_release);
                     return;
                 }
-                // Matches the outer job-ring poll's threshold (moe_handoff.cu)
-                if (++idle < 65536) { cpu_pause(); continue; }
+                // Matches the outer job-ring poll's threshold (moe_handoff.cu); park_req skips
+                // the spin immediately when another component takes the pinned cores
+                if (!park_req.load(std::memory_order_relaxed) && ++idle < 65536) { cpu_pause(); continue; }
 #ifdef __linux__
                 {
-                    // Nap length by time idle, so the wake penalty stays a small fraction of any gap: a decode step
-                    // with a long GPU-only window keeps 100 us naps, 10 ms naps only after seconds between requests
-                    if (idle == 65536) idle_since = std::chrono::steady_clock::now();
-                    const auto idle_for = std::chrono::steady_clock::now() - idle_since;
-                    if (idle_for < std::chrono::milliseconds(100)) std::this_thread::sleep_for(std::chrono::microseconds(100));
-                    else if (idle_for < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    else std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    idle = 65536 + 1;
+                    const uint32_t w = wake_seq.load(std::memory_order_acquire);
+                    sleeping.fetch_add(1, std::memory_order_seq_cst);
+                    if (dispatch.load(std::memory_order_seq_cst) == seen &&
+                        idx < limit.load(std::memory_order_seq_cst))
+                    {
+                        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&wake_seq),
+                                FUTEX_WAIT_PRIVATE, w, nullptr, nullptr, 0);
+                    }
+                    sleeping.fetch_sub(1, std::memory_order_acq_rel);
+                    idle = 0;
                 }
 #else
                 // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
                 // (default 15.6 ms), and the run() barrier turns one late waker into everyone
-                // oversleeping the next phase dispatc
+                // oversleeping the next phase dispatch
                 uint64_t cmp = seen;
                 WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+                idle = 0;
 #endif
                 continue;
             }
@@ -3038,13 +3065,10 @@ struct Pool
         if (pin_threads_enabled() && core_order.empty()) core_order = physical_core_order().order;
         if (spawned > n - 1)
         {
-            limit.store(n, std::memory_order_relaxed);
+            limit.store(n, std::memory_order_seq_cst);
             while (live.load(std::memory_order_acquire) > n - 1)
             {
-#ifndef __linux__
-                // Repeated: a worker that read the old limit may only now be parking
-                WakeByAddressAll(&dispatch);
-#endif
+                wake_helpers();
                 std::this_thread::yield();
             }
             spawned = n - 1;
@@ -3064,10 +3088,9 @@ struct Pool
     // touching fn/ctx. Helpers may safely skip it if real work is published first.
     void prime()
     {
-        dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_release);
-#ifndef __linux__
-        WakeByAddressAll(&dispatch);
-#endif
+        park_req.store(0, std::memory_order_relaxed);
+        dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_seq_cst);
+        wake_helpers();
     }
 
     // Run fn on workers 0..n-1; returns when all are done (implicit barrier). n_req > 0
@@ -3079,14 +3102,13 @@ struct Pool
         int n = num_workers;
         if (n_req > 0 && n_req < n) n = n_req;
         if (n <= 1) { f(c, 0, 1); return; }
+        park_req.store(0, std::memory_order_relaxed);
         ctx = c;
         fn.store(f, std::memory_order_relaxed);
         const uint64_t d0 = done.load(std::memory_order_acquire);
         ++generation;
-        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_release);
-#ifndef __linux__
-        WakeByAddressAll(&dispatch);
-#endif
+        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_seq_cst);
+        wake_helpers();
         f(c, 0, n);
         while (static_cast<int64_t>(done.load(std::memory_order_acquire) - d0) < n - 1)
             cpu_pause();
@@ -3936,6 +3958,11 @@ void exl3_moe_cpu_pool_prime(int threads)
     g_pool.prime();
 }
 
+void exl3_moe_cpu_pool_park()
+{
+    g_pool.park_req.store(1, std::memory_order_release);
+}
+
 // Exported pool self-test (helpers above live in the anonymous namespace of this TU)
 int64_t exl3_moe_cpu_pool_stress(int threads, int iters, int small, int spin)
 {
@@ -4213,6 +4240,7 @@ void exl3_moe_cpu_forward
 #define NO_MOE_CPU() TORCH_CHECK(false, "CPU MoE offload (moe_mul1) is not available on this CPU architecture (x86 AVX2/AVX-512 only)")
 void exl3_moe_cpu_set_prof(bool) {}
 void exl3_moe_cpu_pool_prime(int) {}
+void exl3_moe_cpu_pool_park() {}
 int64_t exl3_moe_cpu_pool_stress(int, int, int, int) { NO_MOE_CPU(); return 0; }
 std::pair<std::vector<int64_t>, int64_t> exl3_moe_cpu_core_order() { return { {}, 0 }; }
 void exl3_moe_cpu_stage_experts(int64_t, const uint32_t*, int, uint8_t*, int) { NO_MOE_CPU(); }

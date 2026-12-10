@@ -523,13 +523,26 @@ class Model_LSMixin(ABC):
         return x
 
 
+    def _activate_moe_cpu_pass(self, park_others: bool = True):
+        hosts = getattr(self.config, "moe_cpu_hosts", None)
+        if not hosts:
+            return
+        comp = getattr(self, "component", "text")
+        if park_others:
+            for k, h in hosts.items():
+                if k != comp:
+                    h.park()
+        h = hosts.get(comp)
+        if h is not None:
+            h.begin_pass()
+
+
     def prefill_ls(
         self,
         x: torch.Tensor,
         params: dict,
     ):
-        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
-            h.begin_pass()
+        self._activate_moe_cpu_pass(park_others = False)
         self.run_section(x, params, 0, self.last_kv_end, True)
         del params["prefill"]
         return None

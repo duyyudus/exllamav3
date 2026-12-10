@@ -354,8 +354,12 @@ class PrefillPipeline:
         self.issued = False
         # Chunks past this wait in the caller, so that a slow device can't collect the output of the ones before it
         self.max_passes = len(self.route) + 1
-        # Pinned attention device and/or CPU-offloaded experts: see _SharedAttnDevice
-        hosts = list((getattr(model.config, "moe_cpu_hosts", None) or {}).values())
+        # Pinned attention device and/or CPU-offloaded experts: see _SharedAttnDevice.
+        # Only wake this model's own CPU worker in stage 0 (a draft component wakes its own
+        # worker when its draft stage runs, avoiding dual-worker core contention)
+        host_map = getattr(getattr(model, "config", None), "moe_cpu_hosts", None) or {}
+        comp = getattr(model, "component", "text")
+        hosts = [host_map[comp]] if comp in host_map else list(host_map.values())
         self.ds = None
         pinned = any(_ds_pinned(module) for module, _, _ in model.fwd_modules)
         if _DS and (hosts or pinned):
