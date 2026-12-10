@@ -44,7 +44,12 @@ class Model_LSMixin(ABC):
 
 
     @staticmethod
-    def _load_attached(modules: list, device: torch.device, max_chunk_size: int | None = None):
+    def _load_attached(
+        modules: list,
+        device: torch.device,
+        max_chunk_size: int | None = None,
+        keep_snapshot: bool = False,
+    ):
         """
         Load another model's modules (a drafter placed by this model's loader, see Model.load_gen) on a
         device, through their own checkpoint's deferred-load arena
@@ -59,7 +64,7 @@ class Model_LSMixin(ABC):
                 else:
                     module.load(device)
                 if defer:
-                    module.config.stc.end_deferred_load()
+                    module.config.stc.end_deferred_load(keep_snapshot = keep_snapshot)
 
 
     def _load_single(
@@ -284,7 +289,9 @@ class Model_LSMixin(ABC):
                                 config.stc.begin_deferred_load(arena = not pin)
                             module.load(load_device, max_chunk_size = max_chunk_size)
                             if defer:
-                                config.stc.end_deferred_load()
+                                # Keep the arena rollback snapshot past the measuring forward and
+                                # headroom checks so a post-load rollback drops the slabs it opened
+                                config.stc.end_deferred_load(keep_snapshot = True)
                         if pin:
                             # Before the measuring forward, so the VRAM accounting reflects the
                             # pinned (host-resident) weights
@@ -378,7 +385,7 @@ class Model_LSMixin(ABC):
                         # below sees them (they run no measuring forward of their own)
                         attached = attached_modules.get(idx, ())
                         if attached:
-                            self._load_attached(attached, load_device, max_chunk_size)
+                            self._load_attached(attached, load_device, max_chunk_size, keep_snapshot = True)
                             if load_device.type == "cuda" and max_transient.get(load_device.index):
                                 i = load_device.index
                                 if torch.cuda.memory_allocated(load_device) + max_transient[i] > device_budget[i]:
@@ -404,6 +411,9 @@ class Model_LSMixin(ABC):
                         # load progress stays honest and rollbacks can't outrun the child
                         for h in getattr(config, "moe_cpu_hosts", {}).values():
                             h.commit_module(module.key)
+                        config.stc.commit_deferred_load()
+                        for am in attached:
+                            am.config.stc.commit_deferred_load()
                         fail = False
                         progress.update(idx + 1)
 
@@ -468,6 +478,8 @@ class Model_LSMixin(ABC):
                 rs.free()
 
         config.stc.close()
+        if getattr(self, "component", "text") == "text":
+            config.stc.release_arena()
         self.active_devices = active_devices
 
         # Python will not run anything in an async function without at least one yield statement
@@ -528,8 +540,7 @@ class Model_LSMixin(ABC):
         x: torch.Tensor,
         params: dict,
     ):
-        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
-            h.begin_pass()
+        self._activate_moe_cpu_pass(park_others = True)
         x = self.run_section(x, params, 0, len(self.fwd_modules), False)
         params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)

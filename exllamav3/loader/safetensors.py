@@ -700,6 +700,7 @@ class SafetensorsCollection:
         them do; the list itself would otherwise keep partially filled blocks resident after
         their tensors are gone (model unload)"""
         self.arena = {}
+        self.arena_snapshot = None
 
 
     def _arena_alloc(self, shape, dtype: torch.dtype, device: torch.device, zeros: bool, enabled: bool = True):
@@ -999,15 +1000,18 @@ class SafetensorsCollection:
         self.deferred_mode = True
         self.deferred_arena = arena
         # Open-block state at the start of the bracket, so an aborted load (a module rolled
-        # off a device by an out-of-memory error) can hand back the blocks it opened and the
-        # space it carved from older ones: the module's tensors die with it, but a block
-        # opened for them would otherwise stay resident on the fullest device
-        self.arena_snapshot = {d: [(e[0], e[1]) for e in blocks] for d, blocks in self.arena.items()}
+        # off a device by an out-of-memory error or post-load headroom check) can hand back the
+        # blocks it opened and the space it carved from older ones: the module's tensors die with
+        # it, but a block opened for them would otherwise stay resident on the fullest device.
+        # Preserves an existing un-committed snapshot so multi-module batches roll back together
+        if getattr(self, "arena_snapshot", None) is None:
+            self.arena_snapshot = {d: [(e[0], e[1]) for e in blocks] for d, blocks in self.arena.items()}
 
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot: bool = False):
         assert self.deferred_mode
-        self.arena_snapshot = None
+        if not keep_snapshot:
+            self.arena_snapshot = None
 
         with (Timer() as timer):
 
@@ -1068,6 +1072,12 @@ class SafetensorsCollection:
             yield
         finally:
             self.deferred_mode = prev
+
+
+    def commit_deferred_load(self):
+        """Drop a slab-arena rollback snapshot kept past end_deferred_load(keep_snapshot=True)
+        once the caller has verified the loaded module stays on its device."""
+        self.arena_snapshot = None
 
 
     def abort_deferred_load(self):
@@ -1278,9 +1288,14 @@ class VariantSafetensorsCollection(SafetensorsCollection):
             stc.begin_deferred_load(arena)
 
 
-    def end_deferred_load(self):
+    def end_deferred_load(self, keep_snapshot: bool = False):
         for stc in [s for _, _, s in self.stcs] + [self.main]:
-            stc.end_deferred_load()
+            stc.end_deferred_load(keep_snapshot = keep_snapshot)
+
+
+    def commit_deferred_load(self):
+        for stc in [s for _, _, s in self.stcs] + [self.main]:
+            stc.commit_deferred_load()
 
 
     @contextmanager
