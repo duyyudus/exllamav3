@@ -1015,7 +1015,11 @@ class MoeCpuHost:
         self.pipe_lock = threading.RLock()
         self.next_slot = 0
         self.slot_last_seq = [0] * MOE_MAX_SLOTS
-        self.num_slots = TUNING.num_slots
+        # The worker owns one bank. Both paths share per-slot sequence/consumption
+        # flags, even when they rotate through different prefixes of that bank.
+        self.prefill_slots = self._slot_count(config.infer_params, "moe_cpu_prefill_slots")
+        self.decode_slots = self._slot_count(config.infer_params, "moe_cpu_decode_slots")
+        self.num_slots = max(self.prefill_slots, self.decode_slots)
         self.cap_rows = TUNING.cap_rows
         # Per-component thread override: config.infer_params.moe_cpu_threads for the main model,
         # draft_moe_cpu_threads for anything else (MTP head / draft model); falls back to the
@@ -1383,7 +1387,8 @@ class MoeCpuHost:
                ("avx512-vnni" if ext.exl3_moe_cpu_has_avx512_vnni() else \
                ("avx512-bw" if ext.exl3_moe_cpu_has_avx512_bw() else \
                ("avx2" if ext.exl3_moe_cpu_has_avx2() else "scalar")))
-        print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
+        print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads, "
+              f"slots {self.prefill_slots}/{self.decode_slots} (prefill/decode)")
         # The worker was spawned before this and pins its own threads; keep the host off them
         _apply_host_affinity(self.threads, TUNING.host_cores)
 
@@ -1437,6 +1442,21 @@ class MoeCpuHost:
         if self.started and self.shm is not None:
             self._parked = True
             ext.exl3_moe_cpu_pass_park(self.base_ptr)
+
+    @staticmethod
+    def _slot_count(params, name):
+        value = getattr(params, name, None)
+        if value is None:
+            return TUNING.num_slots
+        if type(value) is not int or not 1 <= value <= MOE_MAX_SLOTS:
+            raise ValueError(f"{name} must be an integer in 1..{MOE_MAX_SLOTS}")
+        return value
+
+    def _take_slot(self, width):
+        # The previous call may have used a wider prefix.
+        slot = self.next_slot % width
+        self.next_slot = (slot + 1) % width
+        return slot
 
     def submit(self, layer_idx, y, selected_experts, routing_weights):
         """
@@ -1523,8 +1543,7 @@ class MoeCpuHost:
         if counts is None:
             counts = self.dev_count[dev] = \
                 torch.zeros((self.num_slots,), dtype = torch.int32, device = dev)
-        slot_idx = self.next_slot
-        self.next_slot = (self.next_slot + 1) % self.num_slots
+        slot_idx = self._take_slot(self.decode_slots)
         self.seq += 1
         seq = self.seq
         slot = self.slots[slot_idx]
@@ -1556,12 +1575,12 @@ class MoeCpuHost:
             final_2d, slot["out_dev"], counts, slot_idx, ho,
             slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
 
-    def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h):
+    def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h, *, streamed_tail = False):
         """
         Stage inputs and publish one compute job per cap_rows chunk (descriptors, D2H copies
         and data_ready flags only). Waits and readbacks are deferred to _collect_compute so
-        other GPU work can be enqueued in between. BUT! Only up to num_slots jobs deep: a
-        deeper batch inline-collects the (i - num_slots)-th job before reusing its slot.
+        other GPU work can be enqueued in between. BUT! Only up to the active slot count deep: a
+        deeper batch inline-collects the oldest job before reusing its slot.
         Without the window, slot reuse inside one batch waits on a consumed flag whose write
         (in the deferred collect) sits BEHIND the wait on the same stream (an in-stream
         deadlock (second-prompt freeze)) and even under the old done-flag gating the
@@ -1580,14 +1599,16 @@ class MoeCpuHost:
         y_pad = torch.nn.functional.pad(y, (0, hi - h_)) if hi != h_ else y
         rtmp = torch.empty((min(self.cap_rows, rows), ho), dtype = torch.float, device = y.device) \
             if ho != h_ else None
+        # A streamed prefill may have only a few CPU rows after compression.
+        # Use the same phase boundary as the split layer for uncompressed calls.
+        width = self.prefill_slots if streamed_tail or rows >= self.stream_min_rows else self.decode_slots
         jobs = []
         for a in range(0, rows, self.cap_rows):
-            if len(jobs) >= self.num_slots:
+            if len(jobs) >= width:
                 self._collect_one(jobs.pop(0), out, rtmp, h)
             b = min(a + self.cap_rows, rows)
             n = b - a
-            slot_idx = self.next_slot
-            self.next_slot = (self.next_slot + 1) % self.num_slots
+            slot_idx = self._take_slot(width)
             self.seq += 1
             seq = self.seq
             slot = self.slots[slot_idx]
@@ -2333,7 +2354,7 @@ class MoeCpuHost:
             out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
             tail_jobs, rtmp = self._issue_compute(
                 layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
-                routing_weights.index_select(0, tidx), spec, out_t, h)
+                routing_weights.index_select(0, tidx), spec, out_t, h, streamed_tail = True)
 
         aux = self.aux[layer_idx]
         pd = spec["proj_dims"]

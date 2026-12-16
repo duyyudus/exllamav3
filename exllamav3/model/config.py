@@ -64,6 +64,9 @@ class InferParams:
         # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then MoeCpuTuning
         # (see moe_cpu_host.MoeCpuTuning)
         self.moe_cpu_threads = None
+        # Phase-specific handoff widths. Each unset value inherits EXL3_MOE_CPU_SLOTS.
+        self.moe_cpu_prefill_slots = None
+        self.moe_cpu_decode_slots = None
         self.draft_moe_cpu_threads = None
         # Store the vision component's linear-layer weights (fp16 weight or EXL3 trellis) in
         # pinned host memory instead of VRAM, computing straight from a zero-copy device alias.

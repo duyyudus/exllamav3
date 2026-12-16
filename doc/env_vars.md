@@ -415,6 +415,12 @@ Compute job-ring depth and rows per slot (the CPU-tail chunk size). Each slot ho
 in-flight chunk of the D2H-staged input, selected experts and routing weights, and the
 H2D-staged fp32 output.
 
+Set `config.infer_params.moe_cpu_prefill_slots` and `moe_cpu_decode_slots` before
+loading to override the slot count independently (1 to 8). Each unset value inherits
+`EXL3_MOE_CPU_SLOTS`. The worker allocates the larger count once. Small batches
+below the streaming threshold use the decode count. A streamed prefill keeps the
+prefill count even when its remaining CPU work fits in a single row.
+
 ### `EXL3_MOE_CPU_WSLOTS` (default: `2`), `EXL3_MOE_CPU_WSLOT_MB` (default: `32`)
 
 Depth and per-slot size of the pinned/VRAM weight-staging ring used by GPU-streamed prefill.
