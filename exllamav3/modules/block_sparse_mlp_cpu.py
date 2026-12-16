@@ -183,16 +183,24 @@ def register_split_module(infer_params, module):
 
 _STATS_SAVE_INTERVAL = 4096   # decode steps between writes of the expert frequency profile
 _STATS_MIN_STEPS = 64         # decode steps a session needs before its profile is worth keeping
-_PROMOTE_BUDGET = 6         # promotions issued per step over all layers (and as many demotions)
+_PROMOTE_BUDGET = 6         # shared promotion budget multiplier per active CUDA device (overridable via EXL3_MOE_CPU_PROMOTE_BUDGET)
 _PROMOTE_RATIO = 1.5        # a miss is promoted when its decayed count is this many times the victim's
 _PROMOTE_DECAY = 0.98       # per-step decay of the hit counts
+
+
+def _promote_budget(num_devices: int) -> int:
+    env = os.environ.get("EXL3_MOE_CPU_PROMOTE_BUDGET")
+    if env is not None and env.strip() != "":
+        return max(1, int(env))
+    return _PROMOTE_BUDGET * max(num_devices, 1)
 
 
 class _PromoteState:
     """Promote-on-miss bookkeeping over every split module with spares, as [modules, experts] host
     tensors so one step is a few vector ops: the hit-count snapshots (pinned, one device-to-host copy
-    and one event per device per step), the previous snapshot, the placement map mirror and the
-    in-flight mask. Per module, the free slot lists and the transfers in flight stay Python lists"""
+    and one event per device per step), the previous snapshot, the placement map mirror (with a
+    pinned staging mirror so landed updates commit in one non-blocking copy per dirty device) and
+    the in-flight mask. Per module, the free slot lists and the transfers in flight stay Python lists"""
 
     def __init__(self, modules):
         self.head = modules[0]
@@ -214,13 +222,18 @@ class _PromoteState:
         self.snap = torch.zeros((n, e), dtype = torch.float).pin_memory()
         self.snap_np = self.snap.numpy()
         self.prev = np.zeros((n, e), dtype = np.float32)
+        self.inf = np.full((n, e), np.inf, dtype = np.float32)
         self.busy = np.zeros((n, e), dtype = bool)
         self.devices = sorted({torch.device(m.device).index or 0 for m in self.modules})
         self.snap_ev = {}
+        self.map_ev = {}
         self.stats = dict(routed = 0, missed = 0, steps = 0, ms = 0.0)
-        # Per device, the modules' hit counts become row views of one [rows, experts] tensor (the
-        # issue kernels keep writing them in place), so the snapshot and the decay are one call each
+        # Per device, the modules' hit counts and placement maps become row views of contiguous
+        # [rows, experts] tensors, so snapshots, decays and landed map commits are one call each
         self.hists = {}
+        self.maps = {}
+        self.mp_pin = None
+        self.mp_pin_np = None
         for d in self.devices:
             rows = [i for i, m in enumerate(self.modules) if (torch.device(m.device).index or 0) == d]
             a, b = rows[0], rows[-1] + 1
@@ -230,6 +243,17 @@ class _PromoteState:
                 hist[i - a, :m.num_experts].copy_(m._split_hist)
                 m._split_hist = hist[i - a, :m.num_experts]
             self.hists[d] = (a, b, hist)
+            if all(getattr(self.modules[i], "_split_map", None) is not None for i in rows):
+                if self.mp_pin is None:
+                    self.mp_pin = torch.from_numpy(self.mp).clone().pin_memory()
+                    self.mp_pin_np = self.mp_pin.numpy()
+                mdev = self.modules[a]._split_map.device
+                maps = torch.empty((b - a, e), dtype = torch.long, device = mdev)
+                maps.copy_(self.mp_pin[a:b])
+                for i in rows:
+                    m = self.modules[i]
+                    m._split_map = maps[i - a, :m.num_experts]
+                self.maps[d] = (a, b, maps)
         for m in self.modules:
             m._split_snap = None          # the per-module snapshot is superseded by the shared one
 
@@ -243,12 +267,13 @@ def _split_promote_step(ip, modules, rows):
     more. (2) The previous step's hit counts (snapshotted to pinned memory) name the routed experts;
     those the worker computed are the misses. (3) The misses, ranked by count over all layers, take
     free GPU slots of their layer when their count clears the layer's least-used unrouted resident's
-    by _PROMOTE_RATIO, up to _PROMOTE_BUDGET per step: the block is copied from the arena on the
-    promotion stream, ordered after everything the compute stream had enqueued (the slot's last
-    reader was a previous step). (4) The worker slots promotions freed take the least-used unrouted
-    residents, copied out on the promotion stream; the map flips once the copy has landed. Every
-    transfer leaves the expert live where it was until its copy is complete, so a route always finds
-    valid weights. Nothing is issued on a prefill-size step (its stager reads worker slots)."""
+    by _PROMOTE_RATIO, up to _promote_budget(len(devices)) per step: the block is copied from the
+    arena on the promotion stream, ordered after everything the compute stream had enqueued (the
+    slot's last reader was a previous step). (4) The worker slots promotions freed take the
+    least-used unrouted residents, copied out on the promotion stream; the map flips once the copy
+    has landed. Every transfer leaves the expert live where it was until its copy is complete, so a
+    route always finds valid weights. Nothing is issued on a prefill-size step (its stager reads
+    worker slots)."""
     import time
     t0 = time.perf_counter()
     ps = getattr(ip, "moe_cpu_promote_state", None)
@@ -257,6 +282,7 @@ def _split_promote_step(ip, modules, rows):
     verify = os.environ.get("EXL3_MOE_CPU_PROMOTE_VERIFY")
     debug = os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG")
     # (1) landed transfers
+    dirty_devs = set()
     for i, m in enumerate(ps.modules):
         if not m._split_pending:
             continue
@@ -282,9 +308,24 @@ def _split_promote_step(ip, modules, rows):
         m._split_pending = keep
         if idx:
             ps.mp[i, idx] = val
-            dev = torch.device(m.device)
-            with torch.cuda.device(dev):
-                m._split_map[torch.tensor(idx, device = dev)] = torch.tensor(val, device = dev)
+            d_idx = torch.device(m.device).index or 0
+            if d_idx in ps.maps:
+                dirty_devs.add(d_idx)
+            else:
+                dev = torch.device(m.device)
+                with torch.cuda.device(dev):
+                    m._split_map[torch.tensor(idx, device = dev)] = torch.tensor(val, device = dev)
+    for d in dirty_devs:
+        ev_prev = ps.map_ev.get(d)
+        if ev_prev is not None:
+            ev_prev.synchronize()
+        a, b, maps = ps.maps[d]
+        ps.mp_pin_np[a:b] = ps.mp[a:b]
+        with torch.cuda.device(d):
+            maps.copy_(ps.mp_pin[a:b], non_blocking = True)
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(d))
+            ps.map_ev[d] = ev
     # (2) last step's routes: the snapshots land, the next ones go out
     have = bool(ps.snap_ev)
     for ev in ps.snap_ev.values():
@@ -304,22 +345,35 @@ def _split_promote_step(ip, modules, rows):
         import numpy as np
         resident = ps.mp < ps.first
         quiet = resident & ~routed & ~ps.busy                 # demotion candidates
-        inf = np.full(ps.prev.shape, np.inf, dtype = np.float32)
-        victim = np.maximum(np.where(quiet, ps.prev, inf).min(axis = 1), 1.0)   # [n]
+        victim = np.maximum(np.where(quiet, ps.prev, ps.inf).min(axis = 1), 1.0)   # [n]
         misses = routed & ~resident & ~ps.busy
         if debug:
             ps.stats["routed"] += int(routed.sum())
             ps.stats["missed"] += int((routed & ~resident).sum())
+        waited_streams = set()
+        def _order_promo_stream(host, dev):
+            key = (id(host), dev.index or 0)
+            if key not in waited_streams:
+                host.promo_stream(dev).wait_stream(torch.cuda.current_stream(dev))
+                waited_streams.add(key)
         # (3) promotions: the misses that clear the ratio, best counts first, one per layer per step
+        budget = _promote_budget(len(ps.devices))
         ok = misses & (ps.prev >= _PROMOTE_RATIO * victim.reshape(-1, 1))
         if ok.any():
-            score = np.where(ok, ps.prev, -1.0).reshape(-1)
-            order = np.argsort(-score)[:_PROMOTE_BUDGET * 4]
+            nz = np.flatnonzero(ok)
+            vals = ps.prev.reshape(-1)[nz]
+            top_k = budget * 4
+            if nz.size > top_k:
+                part = np.argpartition(-vals, top_k)[:top_k]
+                order = nz[part[np.argsort(-vals[part])]]
+            else:
+                order = nz[np.argsort(-vals)]
             seen = set()
+            width = ps.mp.shape[1]
             for flat in order.tolist():
-                if score[flat] < 0 or len(seen) >= _PROMOTE_BUDGET:
+                if len(seen) >= budget:
                     break
-                i, r = divmod(flat, ps.mp.shape[1])
+                i, r = divmod(flat, width)
                 m = ps.modules[i]
                 if i in seen or not m._split_free_gpu:
                     continue
@@ -330,7 +384,7 @@ def _split_promote_step(ip, modules, rows):
                 g = m._split_free_gpu.pop()
                 dev = torch.device(m.device)
                 with torch.cuda.device(dev):
-                    host.promo_stream(dev).wait_stream(torch.cuda.current_stream(dev))
+                    _order_promo_stream(host, dev)
                     ev = host.promote_expert(m.cpu_layer_idx, c, _split_slot_linears(m, g))
                 m._split_pending.append(dict(kind = "p", r = r, gpu = g, cpu = c, ev = ev))
                 ps.busy[i, r] = True
@@ -340,11 +394,11 @@ def _split_promote_step(ip, modules, rows):
             k = len(m._split_free_cpu)
             if not k:
                 continue
-            cand = np.where(quiet[i], ps.prev[i], inf[i])
-            rs = np.argsort(cand)[:k]
+            cand = np.where(quiet[i], ps.prev[i], ps.inf[i])
+            rs = [int(np.argmin(cand))] if k == 1 else np.argsort(cand)[:k].tolist()
             host, first = m.cpu_host, m.cpu_split_first
             dev = torch.device(m.device)
-            for r in rs.tolist():
+            for r in rs:
                 if cand[r] == np.inf or not m._split_free_cpu:
                     break
                 c = m._split_free_cpu.pop()
@@ -353,7 +407,7 @@ def _split_promote_step(ip, modules, rows):
                     break
                 g = m._split_mp[r]
                 with torch.cuda.device(dev):
-                    host.promo_stream(dev).wait_stream(torch.cuda.current_stream(dev))
+                    _order_promo_stream(host, dev)
                     ev = host.demote_expert(m.cpu_layer_idx, c, _split_slot_linears(m, g))
                 m._split_pending.append(dict(kind = "d", r = r, gpu = g, cpu = c, ev = ev))
                 ps.busy[i, r] = True

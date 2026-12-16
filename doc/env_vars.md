@@ -732,10 +732,27 @@ side stream, and once the copy has landed the placement map sends later routes t
 least-used resident that was not routed goes the other way into the worker slot the promotion
 freed, so the resident set follows the conversation token by token instead of once per sweep, and
 no transfer reads the checkpoint or stops the worker. Needs the pinned arena because the parent
-process DMAs the expert bytes straight between the GPU slots and the worker's memory. Up to six
-promotions per step over all layers (one per layer), and as many demotions; the spares' own experts
+process DMAs the expert bytes straight between the GPU slots and the worker's memory. By default
+the shared per-step promotion budget scales as `6 * num_devices` across all layers (at most one
+promotion per layer per step; e.g. 6 on one GPU, 30 shared across five GPUs so busier cards can
+take more than six while quieter cards take fewer), with as many demotions; the spares' own experts
 start in the worker. `EXL3_MOE_CPU_SWAP_DEBUG=1` prints the transfer counts, the hit rate and the
 step's bookkeeping cost every 128 steps.
+
+### `EXL3_MOE_CPU_PROMOTE_BUDGET` (default: `6 * num_devices`)
+
+Overrides the shared maximum number of promote-on-miss expert promotions issued per decode step
+across all layers (still at most one per layer per step). Unset uses a globally pooled budget of
+`6 * num_devices` so multi-GPU splits utilize each card's independent PCIe link and promotion
+stream while letting hotter devices consume idle capacity from quieter ones.
+
+### `EXL3_DSPARK_COLOC_MARKOV` (default: `1`)
+
+When set to `0`, disables moving the DeepSeek-V4 DSpark drafter's unquantized markov bigram and
+confidence heads (~132 MiB) onto the shared trunk `lm_head` GPU on multi-GPU layer splits. Enabled
+by default when the target `lm_head` GPU has at least 256 MiB of free headroom above the heads'
+size, avoiding a per-round cross-GPU bounce of full-vocabulary draft logits and freeing VRAM on the
+drafter's primary GPU.
 
 Both dynamic modes save each layer's decayed expert selection counts to
 `~/.cache/exllamav3/expert_stats/<hash>.json` (`$XDG_CACHE_HOME` if set; the hash covers the model

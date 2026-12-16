@@ -1063,6 +1063,7 @@ class MoeCpuHost:
         # Promote-on-miss transfers (see BlockSparseMLP_CPU._split_promote_step): per device a
         # stream of its own and two expert-sized staging buffers (packed and native order)
         self._promo = {}
+        self._promo_ready_cache = {}
         self.batch_recon = TUNING.stream_batch_recon
 
     def _spawn(self):
@@ -1134,6 +1135,7 @@ class MoeCpuHost:
                     raise
                 cuda_host_unregister(self.arena_views[last].data_ptr())
                 self.arena_views[last] = None
+                self._promo_ready_cache.clear()
                 self.arena_maps[last].close()
                 self.arena_maps[last] = None
                 self.arena_registered = last
@@ -1901,6 +1903,10 @@ class MoeCpuHost:
     def promote_ready(self, layer_idx, cpu_local):
         """Whether worker expert `cpu_local` of `layer_idx` can be moved by DMA: the arena is
         mapped here and the expert's chunks were page-locked (the pinning may have stopped short)"""
+        key = (layer_idx, cpu_local)
+        cached = self._promo_ready_cache.get(key)
+        if cached is not None:
+            return cached
         if not self.pinned or layer_idx >= len(self.layer_blocks) or self.layer_blocks[layer_idx] is None:
             return False
         if layer_idx not in self.aux or self.specs[layer_idx].get("expert_bytes") is None:
@@ -1908,7 +1914,9 @@ class MoeCpuHost:
         chunks = {self.layer_blocks[layer_idx][cpu_local][0]}
         for proj in self.layer_auxloc[layer_idx][cpu_local]:
             chunks |= {loc[0] for loc in proj if loc is not None}
-        return all(c < len(self.arena_views) and self.arena_views[c] is not None for c in chunks)
+        ready = all(c < len(self.arena_views) and self.arena_views[c] is not None for c in chunks)
+        self._promo_ready_cache[key] = ready
+        return ready
 
 
     def _promo_state(self, device):
@@ -2669,6 +2677,7 @@ class MoeCpuHost:
         self.layer_blocks = []
         self.layer_auxloc = []
         self._promo = {}
+        self._promo_ready_cache.clear()
         maps, self.arena_maps = self.arena_maps, []
         if self._arena_pending is not None:
             maps.append(self._arena_pending[3])

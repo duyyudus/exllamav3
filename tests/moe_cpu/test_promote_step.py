@@ -73,3 +73,44 @@ def test_promote_snapshot_is_one_copy_per_device(device):
     for i, m in enumerate(modules):
         assert torch.equal(ps.snap[i, :m.num_experts], before[i].cpu())
         assert torch.allclose(m._split_hist, before[i] * bsc._PROMOTE_DECAY)
+
+
+@pytest.mark.nogpu
+def test_promote_budget_scales_with_devices_and_env(monkeypatch):
+    monkeypatch.delenv("EXL3_MOE_CPU_PROMOTE_BUDGET", raising = False)
+    assert bsc._promote_budget(1) == bsc._PROMOTE_BUDGET
+    assert bsc._promote_budget(5) == 5 * bsc._PROMOTE_BUDGET
+    monkeypatch.setenv("EXL3_MOE_CPU_PROMOTE_BUDGET", "12")
+    assert bsc._promote_budget(5) == 12
+
+
+def test_promote_map_commit_is_one_copy_per_device(device):
+    ip = SimpleNamespace()
+    modules = []
+    with torch.inference_mode():
+        for _ in range(4):
+            m = _split_module(ip, device, num_experts = 8, first = 4)
+            m.cpu_layer_idx = 0
+            m.cpu_host = SimpleNamespace(stream_min_rows = 32, promote_ready = lambda l, c: False)
+            m._split_map = torch.arange(8, dtype = torch.long, device = device)
+            m._split_free_gpu = [2, 3]
+            m._split_promo_n = 0
+            m._split_demo_n = 0
+            modules.append(m)
+        bsc._split_promote_step(ip, modules, 1)
+        # Simulate two landed promotions on two different modules on the same device
+        ev = torch.cuda.Event()
+        ev.record()
+        torch.cuda.synchronize(device)
+        modules[0]._split_pending.append(dict(kind = "p", r = 5, gpu = 2, cpu = 1, ev = ev))
+        modules[2]._split_pending.append(dict(kind = "p", r = 6, gpu = 3, cpu = 2, ev = ev))
+        with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
+            bsc._split_promote_step(ip, modules, 1)
+        torch.cuda.synchronize(device)
+
+    # 1 copy for the batched pinned map commit + 1 copy for the hit-count snapshot
+    assert sum(e.name == "aten::copy_" for e in prof.events()) == 2
+    assert int(modules[0]._split_map[5]) == 2
+    assert int(modules[2]._split_map[6]) == 3
+    assert modules[0]._split_free_cpu == [1]
+    assert modules[2]._split_free_cpu == [2]

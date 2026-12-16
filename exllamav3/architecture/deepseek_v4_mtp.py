@@ -207,8 +207,10 @@ class DeepseekV4MTPModel(Model):
         self.modules += [self.markov_w1, self.markov_w2, self.confidence]
 
         # Draft length gate: keep the longest prefix with sigmoid(confidence) >= threshold
-        import os
-        self.draft_conf_threshold = float(os.environ.get("EXL3_DSPARK_CONF", "0.5"))
+        import os, struct
+        self.draft_conf_threshold = struct.unpack(
+            "f", struct.pack("f", float(os.environ.get("EXL3_DSPARK_CONF", "0.5")))
+        )[0]
         self._conf_stats = [] if os.environ.get("EXL3_DSPARK_CONF_STATS") else None
 
         self.logit_layer_idx = None
@@ -243,6 +245,86 @@ class DeepseekV4MTPModel(Model):
         self.input_layer.attached_model = weakref.ref(target)
         if getattr(target, "loaded_tp", False):
             self._load_own_embed_head()
+        else:
+            self._colocate_markov_head(target)
+
+
+    def _colocate_markov_head(self, target):
+        """Move the unquantized markov bigram and confidence heads (~132 MB) onto the shared
+        trunk lm_head's GPU so sample_from_state avoids bouncing full-vocab draft logits across
+        devices on every round, while freeing VRAM on the drafter's primary device."""
+        import os
+        if os.environ.get("EXL3_DSPARK_COLOC_MARKOV", "1") == "0":
+            return
+        if self.own_head is not None or target.logit_layer_idx is None:
+            return
+        lm = target.modules[target.logit_layer_idx]
+        lm_dev = getattr(lm, "device", None)
+        w2_dev = getattr(self.markov_w2, "device", None)
+        if lm_dev is None or w2_dev is None:
+            return
+        lm_dev, w2_dev = torch.device(lm_dev), torch.device(w2_dev)
+        if lm_dev == w2_dev or lm_dev.type != "cuda":
+            return
+        if (
+            getattr(self.markov_w1, "embedding", None) is None
+            or getattr(self.markov_w2, "inner", None) is None
+            or getattr(self.confidence, "inner", None) is None
+            or self.markov_w2.quant_type != "fp16"
+            or self.confidence.quant_type != "fp16"
+        ):
+            return
+        needed = (
+            self.markov_w1.embedding.weight.numel() * self.markov_w1.embedding.weight.element_size()
+            + self.markov_w2.inner.weight.numel() * self.markov_w2.inner.weight.element_size()
+            + self.confidence.inner.weight.numel() * self.confidence.inner.weight.element_size()
+            + (self.markov_w2.inner.bias.numel() * self.markov_w2.inner.bias.element_size()
+               if self.markov_w2.inner.bias is not None else 0)
+            + (self.confidence.inner.bias.numel() * self.confidence.inner.bias.element_size()
+               if self.confidence.inner.bias is not None else 0)
+        )
+        free_b, _ = torch.cuda.mem_get_info(lm_dev)
+        if free_b < needed + 256 * 1024 * 1024:
+            return
+        from ..ext import exllamav3_ext as ext
+        # Stage all destination tensors and BC wrappers before mutating any module so a CUDA OOM
+        # leaves the original placement completely intact
+        staged_w1 = None
+        staged_lins = []
+        try:
+            with torch.inference_mode():
+                staged_w1 = to_device(self.markov_w1.embedding.weight.data, lm_dev)
+                for lin in (self.markov_w2, self.confidence):
+                    inner = lin.inner
+                    w = to_device(inner.weight, lm_dev)
+                    b = to_device(inner.bias, lm_dev) if inner.bias is not None else None
+                    bc = ext.BC_LinearFP16(w, b)
+                    staged_lins.append((lin, w, b, bc))
+        except torch.cuda.OutOfMemoryError:
+            staged_w1 = None
+            staged_lins.clear()
+            with torch.cuda.device(lm_dev):
+                torch.cuda.empty_cache()
+            return
+        with torch.inference_mode():
+            self.markov_w1.embedding.weight = torch.nn.Parameter(staged_w1, requires_grad = False)
+            self.markov_w1.device = lm_dev
+            self._markov_w1_dev = staged_w1
+            for lin, w, b, bc in staged_lins:
+                lin.inner.weight = w
+                lin.inner.bias = b
+                lin.inner.bc = bc
+                lin.device = lm_dev
+            torch.cuda.synchronize(lm_dev)
+            if w2_dev.type == "cuda":
+                with torch.cuda.device(w2_dev):
+                    torch.cuda.empty_cache()
+
+
+    @override
+    def unload(self):
+        self._markov_w1_dev = None
+        super().unload()
 
 
     def _load_own_embed_head(self):
@@ -341,7 +423,8 @@ class DeepseekV4MTPModel(Model):
         # gemv + argmax per step, no host round trips (single sync when consumed)
         dev = self.markov_w2.device
         logits = to_dev(logits, dev)
-        seed = to_dev(params["dspark_seed_ids"], dev)
+        seed_t = params["dspark_seed_ids"]
+        seed = to_device(seed_t, dev, non_blocking = (seed_t.device.type == "cpu" and seed_t.is_pinned()))
         if getattr(self, "_markov_w1_dev", None) is None:
             self._markov_w1_dev = to_dev(self.markov_w1.embedding.weight.data, dev)
         w2 = self.markov_w2
@@ -359,15 +442,25 @@ class DeepseekV4MTPModel(Model):
         # position; the generator clamps its window to the longest all-confident prefix
         # (batch max), 0 = skip drafting this round
         cdev = self.confidence.device
-        xpre = to_dev(params["dspark_prenorm"], cdev).half()
+        xpre = to_dev(params["dspark_prenorm"].half(), cdev)
         me = to_dev(torch.stack(embs, dim = 1), cdev).half()
         conf = self.confidence.forward(torch.cat((xpre, me), dim = -1), params)
-        cs = torch.sigmoid(conf.float().squeeze(-1))
+        cs_rows = torch.sigmoid(conf.float().reshape(b, s)).tolist()
         if self._conf_stats is not None:
-            self._conf_stats.append(cs[0].tolist())
-        keep = cs >= self.draft_conf_threshold
-        lens = torch.cumprod(keep.to(torch.int32), dim = 1).sum(dim = 1)
-        params["draft_confidence_len"] = int(lens.max().item())
+            self._conf_stats.append(cs_rows[0])
+        import struct
+        thr = struct.unpack("f", struct.pack("f", float(self.draft_conf_threshold)))[0]
+        max_len = 0
+        for row in cs_rows:
+            k = 0
+            for v in row:
+                if v >= thr:
+                    k += 1
+                else:
+                    break
+            if k > max_len:
+                max_len = k
+        params["draft_confidence_len"] = max_len
         return out
 
 
