@@ -1605,7 +1605,18 @@ class Job:
                     params["last_tokens_only"] = 1
                 then = partial(self.update_draft_from_prefill, seq, prefill_ids, prefill_start) if dm else None
                 if gen.pipeline is not None and len(self.sequences) == 1:
-                    gen.pipeline.prefill(prefill_ids, params, self, to_output, then)
+                    # Predict only an ordinary text chunk with a stable page boundary. The final
+                    # partial page runs separately for recurrent checkpoints. A cache hit or rewind
+                    # can change this prediction; RowTable only consumes an exact history match.
+                    next_ids = None
+                    if (gen.pipeline.ngram_prefetch_ahead and not self.embeddings
+                            and chunk_size is None and gen.recurrent_cache is not None
+                            and (len(gen.active_jobs) == 1 or gen.prefill_priority)):
+                        next_end = min(prefill_end + gen.max_chunk_size, len(seq.sequence_ids) - 1)
+                        next_end = next_end // PAGE_SIZE * PAGE_SIZE
+                        if next_end > prefill_end:
+                            next_ids = seq.sequence_ids.torch_slice(prefill_end, next_end)
+                    gen.pipeline.prefill(prefill_ids, params, self, to_output, then, next_ids = next_ids)
                 else:
                     if to_output:
                         gen.model.forward(input_ids = prefill_ids, params = params)

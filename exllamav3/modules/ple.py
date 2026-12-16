@@ -575,7 +575,7 @@ class PLELayer(Module):
             "PLELayer requires recurrent states for forwards past position 0"
         return self._history(ids), None, None
 
-    def prefetch(self, input_ids: torch.Tensor, params: dict):
+    def prefetch(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         """
         Called by the model before its first layers are issued: stage the n-gram rows for the
         coming forward over input_ids on a worker thread (NGramEmbedding.prefetch), with the
@@ -585,6 +585,20 @@ class PLELayer(Module):
         """
         history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
         self.ple_embedding.prefetch(history)
+        return history
+
+    @property
+    def can_prefetch_next(self):
+        table = self.ple_embedding.table
+        return table is not None and table.on_disk
+
+    def prefetch_next(self, history: torch.Tensor, upcoming: torch.Tensor):
+        # The recurrent state still holds the previous chunk. The prepared history
+        # includes its suffix even when the current input is shorter than the context.
+        ctx = self.ple_embedding.context_len
+        prefix = history[:, history.shape[1] - ctx:]
+        predicted = torch.cat((prefix, self._prepare_ids(upcoming)), dim = 1)
+        self.ple_embedding.prefetch(predicted, speculative = True)
 
     @override
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:

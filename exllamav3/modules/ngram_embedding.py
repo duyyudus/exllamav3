@@ -348,7 +348,7 @@ class NGramEmbedding(Module):
         ext.ngram_dequant(packed, self.K, heads, self.head_bias, rows, False)
         return rows
 
-    def prefetch(self, history: torch.Tensor):
+    def prefetch(self, history: torch.Tensor, *, speculative: bool = False):
         """
         Stage the rows for a coming forward over `history`, the exact (bsz, context + seq) id
         history that forward() will receive, on a worker thread. Decode-sized inputs are ignored.
@@ -357,7 +357,7 @@ class NGramEmbedding(Module):
             return
         n = history.shape[0] * (history.shape[1] - self.context_len)
         if n >= PREFETCH_MIN_TOKENS:
-            self.table.prefetch(history, n * self.num_heads, self._resolve)
+            self.table.prefetch(history, n * self.num_heads, self._resolve, speculative = speculative)
 
     @override
     def forward(

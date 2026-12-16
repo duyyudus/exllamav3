@@ -346,6 +346,9 @@ class PrefillPipeline:
         self.stages = stages
         self.route = [s[0] for s in stages]
         self.draft_stage = draft_stage
+        infer = getattr(getattr(model, "config", None), "infer_params", None)
+        self.lookahead_layer = next((m for m in model._get_prefetch_layers if m.can_prefetch_next), None)
+        self.ngram_prefetch_ahead = self.lookahead_layer is not None and getattr(infer, "ngram_prefetch_ahead", False)
         self.on_idle = on_idle
         self.local = threading.local()
         self.cond = threading.Condition()
@@ -454,7 +457,8 @@ class PrefillPipeline:
             self.cond.notify_all()
 
 
-    def prefill(self, input_ids: torch.Tensor, params: dict, owner, to_output: bool = False, then = None):
+    def prefill(self, input_ids: torch.Tensor, params: dict, owner, to_output: bool = False, then = None,
+                *, next_ids: torch.Tensor | None = None):
         """
         Issue a prefill of input_ids, returning once the first device has it and the recurrent states have moved
         past it, which is what the next chunk needs. to_output runs the whole forward instead of stopping at the
@@ -513,8 +517,14 @@ class PrefillPipeline:
                 for h in (ds.hosts if ds is not None else ()):
                     h.begin_pass()
                 run["x"] = model.prepare_inputs(input_ids, params)
+                # Submit all current reads before the first layer's next chunk.
+                history = None
                 for m in model._get_prefetch_layers:
-                    m.prefetch(run["x"], params)
+                    prepared = m.prefetch(run["x"], params)
+                    if m is self.lookahead_layer:
+                        history = prepared
+                if self.ngram_prefetch_ahead and next_ids is not None and history is not None:
+                    self.lookahead_layer.prefetch_next(history, next_ids)
                 section(0)
                 # Later devices need the states as this chunk found them; the next chunk needs them past it
                 run["params"] = dict(params)

@@ -308,6 +308,12 @@ class DiskTensorHandle:
                 self.fd = _win_open_stream(self.filename)
             else:
                 self.fd = os.open(self.filename, os.O_RDONLY)
+                # Scattered row reads. Sequential checkpoint loads use separate descriptors.
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_RANDOM"):
+                    try:
+                        os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_RANDOM)
+                    except OSError:
+                        pass  # Advisory only; some filesystems do not implement this hint.
         return self.fd
 
     def close(self):

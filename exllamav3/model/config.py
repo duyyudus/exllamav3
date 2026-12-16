@@ -75,6 +75,8 @@ class InferParams:
         self.ngram_stream_from_disk = os.environ.get("EXL3_NGRAM_STREAM", "1") != "0"
         # Keep separate n-gram scale tables in host RAM even when streaming weight rows.
         self.ngram_scale_ram = False
+        # Stage the first disk-backed PLE layer's next chunk during pipelined text prefill.
+        self.ngram_prefetch_ahead = False
         # Hold the n-gram table in RAM (implies ngram_stream_from_disk = False) and mlock() it there, so the kernel
         # can neither swap it out nor reclaim it (a swapped row costs a page-in inside the forward). Linux; needs
         # RLIMIT_MEMLOCK to cover the table or CAP_IPC_LOCK. Set before loading the model

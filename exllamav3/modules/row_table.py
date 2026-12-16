@@ -23,6 +23,11 @@ ids can only cost time. A set's CUDA event marks the last lookup's uploads from 
 writer waits on it before reusing the buffers.
 """
 
+# Linux GatherPool serializes multi-run reads across tables. Submit disk staging in
+# deadline order to one lazy worker, leaving the native pool to parallelize each read.
+# Tables drain their own futures on close and never shut down the shared executor.
+_disk_prefetch = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "disk_prefetch") if os.name != "nt" else None
+
 PREFETCH_ENABLED = os.environ.get("EXL3_NGRAM_PREFETCH", "1") != "0"   # debug/A-B switch
 PREFETCH_MIN_TOKENS = 256   # positions (bsz * seq) below which prefetch() declines (decode-sized)
 MAX_PIN_SETS = 2            # staging sets: one with the last forward's uploads in flight, one being staged
@@ -313,7 +318,7 @@ class RowTable:
                     torch.index_select(store, 0, seg - base if base else seg, out = out[i0 : i1])
             i0 = i1
 
-    def prefetch(self, ids: torch.Tensor, n: int, resolve):
+    def prefetch(self, ids: torch.Tensor, n: int, resolve, *, speculative: bool = False):
         """
         Stage the rows for a coming lookup over `ids`, the exact ids that lookup() will receive,
         on a worker thread; n is the number of rows they resolve to. Decode-sized inputs stage
@@ -322,19 +327,32 @@ class RowTable:
         """
         if not PREFETCH_ENABLED or self.stores is None:
             return
+        # A guess must never evict current work or wait on an in-flight stale gather.
+        if speculative and len(self._pins) >= MAX_PIN_SETS and all(p.held for p in self._pins):
+            return
         ids = ids.to("cpu", torch.int64).contiguous().clone()
         if self._match(ids) is not None:
             return
+        if not speculative:
+            # A completed wrong guess would otherwise occupy one of two sets forever,
+            # disabling future lookahead. Never wait for it on the submission thread.
+            for entry in list(self._pending):
+                if entry["speculative"] and entry["future"].done():
+                    self._retire(entry)
         if self.on_disk:
             for h in self.stores:
                 h._ensure_open()    # lazy open isn't thread-safe; do it here, not on the worker
         pin = self._acquire_pin(n)
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
+        executor = _disk_prefetch if self.on_disk else None
+        if executor is None:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "row_prefetch")
+            executor = self._executor
         self._pending.append({
             "ids": ids,
             "pin": pin,
-            "future": self._executor.submit(self._stage, ids, pin, resolve),
+            "speculative": speculative,
+            "future": executor.submit(self._stage, ids, pin, resolve),
         })
 
     def lookup(
