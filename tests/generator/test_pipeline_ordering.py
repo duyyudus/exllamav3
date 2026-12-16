@@ -45,7 +45,7 @@ class StubState:
 class StubModel:
 
     def __init__(self, delays = None):
-        self.fwd_modules = [None] * 4
+        self.fwd_modules = [(module(d), 0, i) for i, d in enumerate((D0, D0, D1, D1))]
         self.last_kv_end = 4
         self._get_prefetch_layers = []
         self.delays = delays or {}
@@ -233,7 +233,7 @@ def test_flush_is_a_no_op_on_a_worker():
 # Which splits can run this way
 
 def module(device, *children):
-    m = SimpleNamespace(device = device)
+    m = SimpleNamespace(device = device, caps = {})
 
     class Mod:
         def __iter__(self):
@@ -271,18 +271,23 @@ def test_plan_declines_one_device_or_a_revisit(devices):
     assert PrefillPipeline.plan(plan_model(devices), None) is None
 
 
-def test_plan_declines_tp_and_cpu_offload():
+def test_plan_declines_tp():
     m = plan_model(["cuda:0", "cuda:1"])
     m.loaded_tp = True
     assert PrefillPipeline.plan(m, None) is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_plan_cpu_offload_needs_ds_pipeline(monkeypatch, enabled):
+    monkeypatch.setattr("exllamav3.model.prefill_pipeline._DS", enabled)
     m = plan_model(["cuda:0", "cuda:1"])
     m.config.moe_cpu_hosts = {"host": object()}
-    assert PrefillPipeline.plan(m, None) is None
+    assert (PrefillPipeline.plan(m, None) is not None) == enabled
 
 
 def test_plan_declines_a_layer_with_a_part_on_another_device():
     m = plan_model(["cuda:0", "cuda:1"])
-    m.fwd_modules[1] = (module("cuda:1", SimpleNamespace(device = "cuda:0")), 0, 1)
+    m.fwd_modules[1] = (module("cuda:1", SimpleNamespace(device = "cuda:0", caps = {})), 0, 1)
     assert PrefillPipeline.plan(m, None) is None
 
 
