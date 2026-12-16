@@ -169,7 +169,9 @@ class NGramEmbedding(Module):
                    what = f"n-gram table {self.key} held in RAM (--ngram_ram)", lock = lock)
         self._set_table(table, quantized)
         if self.scale is not None:
-            self.scale.open(stc, stream_from_disk and not lock, lock = lock)
+            scale_ram = getattr(infer_params, "ngram_scale_ram", False)
+            self.scale.open(stc, stream_from_disk and not lock and not scale_ram,
+                            what = f"n-gram scales for {self.key} held in RAM", lock = lock)
 
     def _set_table(self, table: RowTable, quantized: bool):
         self.table = table
