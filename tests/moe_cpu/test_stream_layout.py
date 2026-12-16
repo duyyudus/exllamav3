@@ -9,6 +9,7 @@ covered by the kernel tests.
 """
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from threading import RLock
 
 import pytest
 import torch
@@ -59,8 +60,8 @@ def harness(monkeypatch):
         def __getattr__(self, name):
             return getattr(torch, name)
 
-        def device(self, device):
-            return SimpleNamespace(index = 0)
+        def device(self, device, index = 0):
+            return SimpleNamespace(index = index)
 
         def empty(self, *args, **kwargs):
             tensor = torch.empty(*args, **(kwargs | {"device": "cpu"}))
@@ -98,6 +99,8 @@ def harness(monkeypatch):
     def host(specs):
         h = mch.MoeCpuHost.__new__(mch.MoeCpuHost)
         h.specs, h._dev_bufs, h.sstate = specs, {}, {}
+        h.stream_ahead_mb = {}
+        h.pipe_lock = RLock()
         h.num_wslots, h.wslot_size = 2, 4096
         h.cap_rows, h.stream_min_rows, h.stream_t, h.batch_experts = 64, 1, 1, 24
         h.aux = {i: {key: [None] for key in ("suh_g", "svh_g", "suh_u", "svh_u", "suh_d", "svh_d")}
