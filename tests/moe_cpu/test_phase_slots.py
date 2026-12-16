@@ -133,3 +133,68 @@ def test_shared_consumption_flags_across_phase_changes(monkeypatch):
         (i, i + 9 if i < 4 else i + 1) for i in range(8)
     ]
     assert host.slot_last_seq == list(range(13, 21))
+
+
+def test_early_collect_stream_ordering(monkeypatch):
+    from contextlib import contextmanager
+
+    host = make_host(4, 4)
+    setup_slots(host, 6)
+    host.next_slot = 0
+    trace = []
+
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_event(self, ev):
+            trace.append(("wait_event", self.name, ev.name))
+
+    class FakeEvent:
+        def __init__(self, name):
+            self.name = name
+
+        def record(self, stream):
+            trace.append(("record", self.name, stream.name))
+
+    comp = FakeStream("compute")
+    coll = FakeStream("collect")
+    cur = [comp]
+
+    @contextmanager
+    def use_stream(s):
+        prev = cur[0]
+        cur[0] = s
+        try:
+            yield
+        finally:
+            cur[0] = prev
+
+    monkeypatch.setattr(mh.torch.cuda, "current_stream", lambda: cur[0])
+    monkeypatch.setattr(mh.torch.cuda, "stream", use_stream)
+    monkeypatch.setattr(
+        mh.ext, "exl3_moe_flag_wait",
+        lambda slot, seq, abort: trace.append(("wait_consumed", cur[0].name, slot, seq)),
+    )
+    monkeypatch.setattr(
+        mh.ext, "exl3_moe_flag_write",
+        lambda slot, seq: trace.append(("data_ready", cur[0].name, slot, seq)),
+    )
+    monkeypatch.setattr(
+        host, "_collect_one",
+        lambda job, *args: trace.append(("collect", cur[0].name, job[1], job[0])),
+    )
+
+    x = torch.ones(6, 1)
+    alloc_ev, ready_ev = FakeEvent("alloc"), FakeEvent("ready")
+    jobs, _ = host._issue_compute(
+        0, x, x, x, dict(hi = 1, ho = 1, topk = 1), x, 1,
+        streamed_tail = True, collect_stream = coll, alloc_ev = alloc_ev, ready_ev = ready_ev,
+    )
+    assert jobs == []
+    # Allocation guard must precede every issue/collect so no cross-stream cycle can form.
+    assert trace[:2] == [("record", "alloc", "compute"), ("wait_event", "collect", "alloc")]
+    # Every job is issued on compute and immediately collected on collect, including slot reuse.
+    assert ("collect", "collect", 0, 1) in trace
+    assert trace.index(("collect", "collect", 0, 1)) < trace.index(("wait_consumed", "compute", 0, 1))
+    assert trace[-1] == ("record", "ready", "collect")

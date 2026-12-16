@@ -1575,7 +1575,8 @@ class MoeCpuHost:
             final_2d, slot["out_dev"], counts, slot_idx, ho,
             slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
 
-    def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h, *, streamed_tail = False):
+    def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h, *,
+                       streamed_tail = False, collect_stream = None, alloc_ev = None, ready_ev = None):
         """
         Stage inputs and publish one compute job per cap_rows chunk (descriptors, D2H copies
         and data_ready flags only). Waits and readbacks are deferred to _collect_compute so
@@ -1585,7 +1586,14 @@ class MoeCpuHost:
         (in the deferred collect) sits BEHIND the wait on the same stream (an in-stream
         deadlock (second-prompt freeze)) and even under the old done-flag gating the
         worker's next compute could overwrite a slot output the deferred readback had not
-        fetched yet. Caller holds device guard.
+        fetched yet.
+
+        When `collect_stream` is given (streamed prefill tail), each job's readback and
+        consumed-flag release is enqueued onto that stream right after its issue, ordered behind
+        `alloc_ev` (recorded before any consumed wait on the compute stream so no cross-stream
+        cycle can form) and followed by `ready_ev`. That releases shared slots as soon as the
+        CPU finishes instead of holding them behind the layer's streamed weight copies and
+        kernels on the compute stream. Caller holds device guard.
         """
         if self._parked:
             self.begin_pass()
@@ -1602,9 +1610,16 @@ class MoeCpuHost:
         # A streamed prefill may have only a few CPU rows after compression.
         # Use the same phase boundary as the split layer for uncompressed calls.
         width = self.prefill_slots if streamed_tail or rows >= self.stream_min_rows else self.decode_slots
+        if collect_stream is not None:
+            alloc_ev.record(torch.cuda.current_stream())
+            collect_stream.wait_event(alloc_ev)
+            if out.is_cuda:
+                out.record_stream(collect_stream)
+            if rtmp is not None and rtmp.is_cuda:
+                rtmp.record_stream(collect_stream)
         jobs = []
         for a in range(0, rows, self.cap_rows):
-            if len(jobs) >= width:
+            if collect_stream is None and len(jobs) >= width:
                 self._collect_one(jobs.pop(0), out, rtmp, h)
             b = min(a + self.cap_rows, rows)
             n = b - a
@@ -1643,7 +1658,14 @@ class MoeCpuHost:
             slot["w"][:n].copy_(routing_weights[a:b], non_blocking = True)
             ext.exl3_moe_flag_write(slot["data_ready"], seq)
             self.slot_last_seq[slot_idx] = seq
-            jobs.append((seq, slot_idx, a, b, n))
+            job_rec = (seq, slot_idx, a, b, n)
+            if collect_stream is not None:
+                with torch.cuda.stream(collect_stream):
+                    self._collect_one(job_rec, out, rtmp, h)
+            else:
+                jobs.append(job_rec)
+        if collect_stream is not None:
+            ready_ev.record(collect_stream)
         return jobs, rtmp
 
     def _collect_one(self, job, out, rtmp, h):
@@ -1769,6 +1791,9 @@ class MoeCpuHost:
         bufs = self._device_buffers(device)
         st = dict(
             copy_stream = torch.cuda.Stream(device = device),
+            collect_stream = torch.cuda.Stream(device = device),
+            tail_alloc_ev = torch.cuda.Event(),
+            tail_ready_ev = torch.cuda.Event(),
             vram_slots = bufs["vram_slots"],
             native_slots = bufs["native_slots"],
             wready_ev = [torch.cuda.Event() for _ in range(self.num_wslots)],
@@ -2347,14 +2372,31 @@ class MoeCpuHost:
         sel_tail, tidx = p["sel_tail"], p["tidx"]
         n_ahead = len(p["ahead_views"]) if pre is not None else 0
 
-        # CPU tail: issue only; the waits and readbacks come after the streamed batches are enqueued
+        # CPU tail: issue and enqueue readbacks onto the device's dedicated collect stream so
+        # shared slots are released as soon as the CPU finishes, instead of sitting behind the
+        # streamed weight copies and compute below. EXL3_MOE_COLLECT_STREAM=0 restores deferred
+        # compute-stream collection for A/B tests
         n_tail = tidx.shape[0]
         tail_jobs = None
+        tail_ready_ev = None
         if n_tail:
             out_t = torch.empty((n_tail, h), dtype = torch.float, device = y.device)
-            tail_jobs, rtmp = self._issue_compute(
-                layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
-                routing_weights.index_select(0, tidx), spec, out_t, h, streamed_tail = True)
+            use_cs = (os.environ.get("EXL3_MOE_COLLECT_STREAM", "1") != "0"
+                      and st.get("collect_stream") is not None)
+            if use_cs:
+                tail_jobs, rtmp = self._issue_compute(
+                    layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
+                    routing_weights.index_select(0, tidx), spec, out_t, h,
+                    streamed_tail = True,
+                    collect_stream = st["collect_stream"],
+                    alloc_ev = st["tail_alloc_ev"],
+                    ready_ev = st["tail_ready_ev"],
+                )
+                tail_ready_ev = st["tail_ready_ev"]
+            else:
+                tail_jobs, rtmp = self._issue_compute(
+                    layer_idx, y.index_select(0, tidx), sel_tail.index_select(0, tidx),
+                    routing_weights.index_select(0, tidx), spec, out_t, h, streamed_tail = True)
 
         aux = self.aux[layer_idx]
         pd = spec["proj_dims"]
@@ -2537,7 +2579,10 @@ class MoeCpuHost:
                 st["ahead_consumed_ev"].record(torch.cuda.current_stream())
 
         # Collect the CPU tail (by now usually complete) and merge
-        if tail_jobs:
+        if tail_ready_ev is not None:
+            torch.cuda.current_stream().wait_event(tail_ready_ev)
+            out.index_add_(0, tidx, out_t)
+        elif tail_jobs:
             self._collect_compute(tail_jobs, out_t, rtmp, h)
             out.index_add_(0, tidx, out_t)
         return out

@@ -491,6 +491,15 @@ on a slow-link device the CPU tail now starts after the resident experts.
 `0` disables the copy-ahead ring at runtime (read per layer), restoring the one-shot path while
 keeping the ring allocated. For A/B tests in a running server.
 
+### `EXL3_MOE_COLLECT_STREAM` (default: `1`)
+
+During streamed prefill, read back each CPU tail job and publish its `consumed` flag on a
+dedicated per-device CUDA stream right after issue instead of deferring collection to the end
+of the layer's compute stream. Prevents slow-link GPUs from holding shared CPU job slots while
+streaming weights, with no extra VRAM (reuses the layer's `out_t` tensor, synced back via a
+stream event before accumulation). `0` restores deferred compute-stream collection at runtime
+(read per layer), for A/B tests.
+
 ### `EXL3_MOE_CPU_MAX_ISA` (default: unset, auto-detect)
 
 Caps the CPU kernel's runtime ISA detection at `scalar`, `avx2`, `bw`/`avx512bw`,
