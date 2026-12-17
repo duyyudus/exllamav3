@@ -754,6 +754,22 @@ by default when the target `lm_head` GPU has at least 256 MiB of free headroom a
 size, avoiding a per-round cross-GPU bounce of full-vocabulary draft logits and freeing VRAM on the
 drafter's primary GPU.
 
+### `EXL3_MOE_CPU_SPLIT` (default: `0`), `EXL3_DRAFT_MOE_CPU_SPLIT` (default: unset)
+
+Number of tail routed experts per eligible block-sparse MoE layer to keep on the CPU worker
+(per-layer split mode). Accepts either a single non-negative integer (uniform across all layers) or
+a comma-separated per-layer spec such as `0-16:98,17-23:142,24-29:115,30-34:78,35-39:98` or
+`0:56,1:80,2:96` (inclusive ranges `a-b` / `a..b`, single layer `i`, and optional `*:default`).
+When `EXL3_DRAFT_MOE_CPU_SPLIT` is unset, draft / MTP components inherit `EXL3_MOE_CPU_SPLIT`;
+`0` keeps draft/MTP experts on GPU.
+
+### `EXL3_NGRAM_GATHER_STEP` (default: `32`)
+
+Maximum consecutive-row runs grouped into a single lock-free worker task during Linux
+`ngram_gather_cpu` prefill gathers. Capping at `32` keeps all 32 worker threads sweeping a narrow
+sliding LBA window in lockstep (improving HMB L2P cache locality on DRAM-less NVMe drives) while
+keeping single-run parallelism for small decode gathers.
+
 Both dynamic modes save each layer's decayed expert selection counts to
 `~/.cache/exllamav3/expert_stats/<hash>.json` (`$XDG_CACHE_HOME` if set; the hash covers the model
 directory and the expert count) every 4096 decode steps and on unload, and the next load of the same

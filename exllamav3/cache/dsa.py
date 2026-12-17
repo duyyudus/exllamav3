@@ -430,17 +430,19 @@ def mark_written(device: torch.device) -> torch.cuda.Event:
 
 
 def pull_tensor(t: torch.Tensor, written: torch.cuda.Event, device: torch.device) -> torch.Tensor:
-    """Copy of t on device, through pinned host memory (see above)"""
+    """Copy of t on device, through pinned host memory (see above). Materializes non-contiguous
+    views on the side stream after waiting for `written`, so the copy never races the producer."""
     side = _side_stream(t.device, device)
     with torch.cuda.stream(side):
         side.wait_event(written)
         t.record_stream(side)
-        h = torch.empty(t.shape, dtype = t.dtype, pin_memory = True)
-        h.copy_(t, non_blocking = True)
+        src = t if t.is_contiguous() else t.contiguous()
+        h = torch.empty(src.shape, dtype = src.dtype, pin_memory = True)
+        h.copy_(src, non_blocking = True)
         done = torch.cuda.Event()
         done.record(side)
     torch.cuda.current_stream(device).wait_event(done)
-    r = torch.empty(t.shape, dtype = t.dtype, device = device)
+    r = torch.empty(src.shape, dtype = src.dtype, device = device)
     r.copy_(h, non_blocking = True)
     return r
 

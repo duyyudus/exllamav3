@@ -1223,6 +1223,12 @@ class MoeCpuHost:
             # handed to kernels on device B (illegal memory access on the first  multi-chunk
             # prefill after a cross-device rollback)
             idx = self.by_key[key]
+            spec = self.specs[idx]
+            if spec["up_keys"] != up_keys or spec["down_keys"] != down_keys or spec["gate_keys"] != gate_keys:
+                raise RuntimeError(
+                    f"CPU MoE rollback retry for {key} changed offloaded experts "
+                    f"({spec['num_experts']} -> {len(up_keys)}); per-layer splits must be invariant across devices"
+                )
             self.live_layers += 1
             if aux is not None:
                 self.aux[idx] = aux

@@ -5,6 +5,7 @@ import torch
 import weakref
 
 from ..cache import Cache
+from ..cache.dsa import pull_tensor
 from ..model.model import Model
 from ..modules import RMSNorm, Linear, Embedding, GatedMLP, BlockSparseMLP, TransformerBlock, \
     HyperConnection, HyperHead
@@ -393,17 +394,50 @@ class DeepseekV4MTPModel(Model):
         if lengths is not None:
             max_length = max(lengths)
             target_hidden = [t[:, :max_length] for t in target_hidden]
-        device = self.input_layer.main_proj.device
-        for i in range(len(target_hidden)):
-            target_hidden[i] = to_device(target_hidden[i], device)
-        th = torch.cat(target_hidden, dim = -1)
-        params = dict(params)
-        params["dspark_main_x"] = self.input_layer.project_taps(th, {})
+        n_total = target_hidden[0].shape[1]
         positions = params["cache_seqlens"].tolist()
-        plan = self.attn_modules[0].plan_state_rows(rsg, positions, lengths, th.shape[1])
+        plan = self.attn_modules[0].plan_state_rows(rsg, positions, lengths, n_total)
+        # Skip leading rows that every active row's ring rebase immediately discards, before
+        # copying taps across devices or projecting them (bit-exact for the kept ring rows)
+        active_skips = []
+        for p in plan:
+            if p is None:
+                continue
+            _, _, n, _, shift, n_keep, n_from_ring = p
+            active_skips.append(0 if shift == 0 else max(0, n - (n_keep - n_from_ring)))
+        if not active_skips:
+            return
+        skip = min(active_skips)
+        if skip > 0:
+            target_hidden = [t[:, skip:] for t in target_hidden]
+        device = self.input_layer.main_proj.device
+        evs = params.get("export_state_events")
+        moved = []
+        for i, t in enumerate(target_hidden):
+            if t.device == device:
+                moved.append(t)
+            elif (
+                evs is not None
+                and i < len(evs)
+                and t.device.type == "cuda"
+                and torch.device(device).type == "cuda"
+            ):
+                # Pull on a side stream ordered behind the tap's write event so the download
+                # (and any non-contiguous slice materialization) waits for chunk c's write
+                # without stalling behind the next pipelined chunk on the source device
+                moved.append(pull_tensor(t, evs[i], device))
+            else:
+                t_c = t if t.is_contiguous() else t.contiguous()
+                moved.append(to_device(t_c, device))
+        th = torch.cat(moved, dim = -1)
+        params = dict(params)
+        params.pop("dev_cache", None)
+        if skip > 0:
+            params["cache_seqlens"] = params["cache_seqlens"] + skip
+        params["dspark_main_x"] = self.input_layer.project_taps(th, {})
         for attn in self.attn_modules:
             mx = get_for_device(params, "dspark_main_x", attn.device)
-            attn.write_state_rows(rsg, plan, attn.project_rows(mx, params))
+            attn.write_state_rows(rsg, plan, attn.project_rows(mx, params), skip = skip)
         DSparkAttention.commit_state_rows(rsg, plan)
 
 

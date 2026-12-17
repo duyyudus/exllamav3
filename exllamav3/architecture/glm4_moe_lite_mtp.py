@@ -26,6 +26,8 @@ class Glm4MoeLiteMTPModel(Model):
     its own model.layers.47.embed_tokens and shared_head.head tensors are not loaded.
     """
 
+    mtp_uses_text_layer_indices = True
+
     def __init__(
         self,
         config: Glm4MoeLiteConfig,

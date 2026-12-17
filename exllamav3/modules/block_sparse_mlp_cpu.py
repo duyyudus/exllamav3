@@ -1,7 +1,21 @@
 from __future__ import annotations
 import os
+import re
 import torch
 from ..ext import exllamav3_ext as ext
+from ..model.config import is_moe_cpu_split_enabled, parse_moe_cpu_split, resolve_moe_cpu_split
+
+_SPLIT_LAYER_RE = re.compile(r"(?:^|\.)(?:layers|mtp)\.(\d+)\.")
+
+
+def _split_layer_index(key: str | None) -> int | None:
+    if not key:
+        return None
+    m = _SPLIT_LAYER_RE.search(key)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\.(\d+)\.", key)
+    return int(m.group(1)) if m else None
 
 # Kernel-fused issue/collect for decode-size split jobs (EXL3_MOE_SPLIT_FUSED=0 restores the
 # cudaMemcpyAsync path for A/B testing)
@@ -507,7 +521,7 @@ class BlockSparseMLP_CPU:
         budget = getattr(ip, "moe_cpu_offload", 0) if comp == "text" \
             else getattr(ip, "draft_moe_cpu_offload", 0)
         if budget:
-            assert not getattr(ip, "moe_cpu_split", 0), \
+            assert not is_moe_cpu_split_enabled(getattr(ip, "moe_cpu_split", 0)), \
                 "moe_cpu_split and moe_cpu_offload are mutually exclusive: the split offloads " \
                 "a slice of every eligible layer's experts, whole-layer offload takes entire " \
                 "layers — pick one"
@@ -535,8 +549,44 @@ class BlockSparseMLP_CPU:
         # via draft_moe_cpu_split (None inherits moe_cpu_split)
         comp = getattr(ip, "moe_cpu_component", "text")
         draft_split = getattr(ip, "draft_moe_cpu_split", None)
-        split_k = int(getattr(ip, "moe_cpu_split", 0)) if (comp == "text" or draft_split is None) \
-            else int(draft_split)
+        use_text = comp == "text" or draft_split is None
+        attr = "moe_cpu_split" if use_text else "draft_moe_cpu_split"
+        raw_split = getattr(ip, attr, 0)
+        # Validate against the component's layer count (when known) and normalize once onto `ip`
+        # so subsequent layers do not reparse string/list/dict specs. Note: if a non-text component
+        # inherits the text split, validate against the text layer count rather than the shorter MTP count.
+        layer_idx = _split_layer_index(getattr(self, "key", None))
+        n_text = getattr(self.config, "num_hidden_layers", None)
+        n_mtp = getattr(self.config, "num_mtp_layers", None)
+        mtp_cls = (getattr(self.config, "model_classes", None) or {}).get("mtp")
+        # Only architectures whose MTP layers continue trunk numbering (layers.{num_hidden_layers+i},
+        # e.g. GLM-4/5 and Hy-V3) allow layer indices >= num_hidden_layers; architectures using
+        # separate mtp.{i} keys (e.g. DeepSeek-V4) stay strictly bounded to 0..num_hidden_layers-1.
+        mtp_shifted = bool(getattr(mtp_cls, "mtp_uses_text_layer_indices", False)) or (
+            isinstance(layer_idx, int)
+            and isinstance(n_text, int)
+            and n_text > 0
+            and layer_idx >= n_text
+        )
+        if use_text:
+            if isinstance(n_text, int) and n_text > 0:
+                extra = (
+                    n_mtp
+                    if (draft_split is None and mtp_shifted and isinstance(n_mtp, int) and n_mtp > 0)
+                    else 0
+                )
+                max_layers = n_text + extra
+            else:
+                max_layers = None
+        else:
+            if mtp_shifted and isinstance(n_text, int) and n_text > 0:
+                max_layers = n_text + (n_mtp if isinstance(n_mtp, int) and n_mtp > 0 else 1)
+            else:
+                max_layers = n_mtp if isinstance(n_mtp, int) and n_mtp > 0 else None
+        parsed_split = parse_moe_cpu_split(raw_split, max_layers = max_layers)
+        if parsed_split is not raw_split:
+            setattr(ip, attr, parsed_split)
+        split_k = resolve_moe_cpu_split(parsed_split, layer_idx)
         if split_k:
             assert not getattr(ip, "moe_cpu_offload", 0) and not getattr(ip, "draft_moe_cpu_offload", 0), \
                 "moe_cpu_split and moe_cpu_offload are mutually exclusive: the split offloads " \
@@ -1019,7 +1069,7 @@ class BlockSparseMLP_CPU:
         self.cpu_split_first = first
         mode = ("promote-on-miss" if spares else "dynamic") if self._split_dynamic else "static"
         print(f" -- CPU split experts (worker, {mode}): {self.key} "
-              f"[{first}..{self.num_experts}) of {self.num_experts}"
+              f"[{first}..{self.num_experts}) of {self.num_experts} on {self.device}"
               + (f", {spares} spare slots" if spares else "")
               + (", placement from saved profile" if getattr(self, "_split_seeded", False) else ""))
         return True

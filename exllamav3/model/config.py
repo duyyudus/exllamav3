@@ -1,6 +1,6 @@
 from __future__ import annotations
 from abc import ABC
-import os, json
+import os, json, re
 import torch
 from ..util.backend import INT8_GEMV_MODE
 from dataclasses import dataclass
@@ -9,11 +9,178 @@ from ..loader import SafetensorsCollection
 from ..util.file import read_dict, no_value, no_default
 import uuid
 
+_SPLIT_RANGE_RE = re.compile(r"^(\d+)(?:(?:-|\.\.)(\d+))?$")
+MAX_MOE_CPU_SPLIT_LAYER_IDX = 4096
+
+
+class MoeCpuSplitSpec:
+    """Normalized, bounded per-layer CPU MoE split specification stored as intervals."""
+
+    __slots__ = ("ranges", "default", "max_layer_idx")
+
+    def __init__(self, ranges: tuple[tuple[int, int, int], ...], default: int = 0):
+        self.ranges = ranges
+        self.default = default
+        self.max_layer_idx = max((b for _, b, _ in ranges), default = -1)
+
+    def validate_layers(self, num_layers: int | None):
+        if num_layers is not None and self.max_layer_idx >= num_layers:
+            raise ValueError(
+                f"moe_cpu_split layer index {self.max_layer_idx} is out of range for model with "
+                f"{num_layers} layers (0..{num_layers - 1})"
+            )
+
+    def resolve(self, layer_idx: int | None) -> int:
+        if layer_idx is not None:
+            for a, b, count in reversed(self.ranges):
+                if a <= layer_idx <= b:
+                    return count
+        return self.default
+
+    def enabled(self) -> bool:
+        return self.default > 0 or any(count > 0 for _, _, count in self.ranges)
+
+    def __repr__(self) -> str:
+        parts = [f"{a}:{c}" if a == b else f"{a}-{b}:{c}" for a, b, c in self.ranges]
+        if self.default:
+            parts.append(f"*:{self.default}")
+        return f"MoeCpuSplitSpec({','.join(parts)!r})"
+
+
+def parse_moe_cpu_split(value, max_layers: int | None = None):
+    """Parse a uniform or per-layer CPU MoE split spec without expanding ranges.
+
+    Accepted forms:
+      - int >= 0 (or numeric string like "115"): uniform tail count for every layer
+      - MoeCpuSplitSpec: already normalized (validated against max_layers if given)
+      - list[int] / tuple[int, ...]: per-layer counts indexed by layer id (missing layers -> 0)
+      - dict[int, int]: explicit per-layer map with optional "*" default
+      - str spec: comma-separated entries "idx:count", "a-b:count", "a..b:count" (inclusive),
+        or "*:default" for unspecified layers.
+    """
+    if value is None:
+        return None
+    if isinstance(value, MoeCpuSplitSpec):
+        value.validate_layers(max_layers)
+        return value
+    if isinstance(value, bool):
+        raise ValueError("moe_cpu_split must be a non-negative int, list[int], dict, or per-layer spec string")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"moe_cpu_split must be non-negative, got {value}")
+        return value
+
+    upper_bound = (max_layers - 1) if max_layers is not None else MAX_MOE_CPU_SPLIT_LAYER_IDX
+    if isinstance(value, (list, tuple)):
+        if len(value) - 1 > upper_bound:
+            raise ValueError(
+                f"moe_cpu_split list length {len(value)} exceeds max layer count {upper_bound + 1}"
+            )
+        ranges = []
+        for idx, item in enumerate(value):
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise ValueError(f"moe_cpu_split list entry {idx} must be a non-negative int, got {item!r}")
+            ranges.append((idx, idx, item))
+        spec = MoeCpuSplitSpec(tuple(ranges), 0)
+        spec.validate_layers(max_layers)
+        return spec
+    if isinstance(value, dict):
+        ranges = []
+        default = 0
+        for k, v in value.items():
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"moe_cpu_split value for {k!r} must be a non-negative int, got {v!r}")
+            if k == "*":
+                default = v
+                continue
+            if isinstance(k, bool) or not isinstance(k, int) or k < 0:
+                raise ValueError(f"moe_cpu_split dict key must be non-negative int or '*', got {k!r}")
+            if k > upper_bound:
+                raise ValueError(f"moe_cpu_split layer index {k} exceeds maximum {upper_bound}")
+            ranges.append((k, k, v))
+        spec = MoeCpuSplitSpec(tuple(ranges), default)
+        spec.validate_layers(max_layers)
+        return spec
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError("moe_cpu_split string spec cannot be empty")
+        if ":" not in s:
+            try:
+                n = int(s)
+            except ValueError as e:
+                raise ValueError(f"Invalid moe_cpu_split spec {value!r}") from e
+            if n < 0:
+                raise ValueError(f"moe_cpu_split must be non-negative, got {n}")
+            return n
+        ranges = []
+        default = 0
+        for part in s.split(","):
+            part = part.strip()
+            if not part:
+                raise ValueError(f"Empty segment in moe_cpu_split spec {value!r}")
+            if ":" not in part:
+                raise ValueError(f"Expected 'layers:count' in moe_cpu_split spec segment {part!r}")
+            lhs, rhs = part.split(":", 1)
+            lhs, rhs = lhs.strip(), rhs.strip()
+            try:
+                count = int(rhs)
+            except ValueError as e:
+                raise ValueError(f"Invalid expert count {rhs!r} in moe_cpu_split spec {value!r}") from e
+            if count < 0:
+                raise ValueError(f"Negative expert count {count} in moe_cpu_split spec {value!r}")
+            if lhs == "*":
+                default = count
+                continue
+            m = _SPLIT_RANGE_RE.match(lhs)
+            if not m:
+                raise ValueError(f"Invalid layer selector {lhs!r} in moe_cpu_split spec {value!r}")
+            a = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) is not None else a
+            if b < a:
+                raise ValueError(f"Reversed layer range {lhs!r} in moe_cpu_split spec {value!r}")
+            if b > upper_bound:
+                raise ValueError(
+                    f"moe_cpu_split layer index {b} in {lhs!r} exceeds maximum {upper_bound}"
+                )
+            ranges.append((a, b, count))
+        spec = MoeCpuSplitSpec(tuple(ranges), default)
+        spec.validate_layers(max_layers)
+        return spec
+    raise ValueError(f"Unsupported moe_cpu_split type: {type(value).__name__}")
+
+
+def resolve_moe_cpu_split(spec, layer_idx: int | None, max_layers: int | None = None) -> int:
+    """Resolve a uniform or per-layer moe_cpu_split spec for one layer index."""
+    if spec is None:
+        return 0
+    parsed = spec if isinstance(spec, (int, MoeCpuSplitSpec)) else parse_moe_cpu_split(spec, max_layers)
+    if isinstance(parsed, int):
+        if isinstance(parsed, bool) or parsed < 0:
+            raise ValueError(f"moe_cpu_split must be a non-negative int, got {parsed!r}")
+        return parsed
+    parsed.validate_layers(max_layers)
+    return parsed.resolve(layer_idx)
+
+
+def is_moe_cpu_split_enabled(spec) -> bool:
+    """True when a uniform or per-layer moe_cpu_split spec offloads at least one expert."""
+    if spec is None:
+        return False
+    parsed = spec if isinstance(spec, (int, MoeCpuSplitSpec)) else parse_moe_cpu_split(spec)
+    if isinstance(parsed, int):
+        return parsed > 0
+    return parsed.enabled()
+
+
 @dataclass
 class InferParams:
     """
     Runtime inference parameters. Configure before loading model/modules
     """
+
+    resolve_moe_cpu_split = staticmethod(resolve_moe_cpu_split)
+    is_moe_cpu_split_enabled = staticmethod(is_moe_cpu_split_enabled)
 
     # Conversion only: keep block-scaled fp4/fp8 checkpoint linears packed as stored and dequantize to fp16 per
     # use (LinearFP16Packed), so a layer of hundreds of fp4 experts costs a quarter of its fp16 footprint
@@ -48,13 +215,19 @@ class InferParams:
         self.moe_cpu_offload_assigned = {}
         # Experimental: per-layer expert split — run the TAIL N routed experts of every
         # eligible block-sparse MoE layer on the CPU worker instead of whole layers, so the
-        # CPU GEMMs overlap each layer's own GPU expert compute. Mutually exclusive with
-        # moe_cpu_offload. Layer-split mode only; requires mul1-codebook experts
-        self.moe_cpu_split = int(os.environ.get("EXL3_MOE_CPU_SPLIT", 0))
+        # CPU GEMMs overlap each layer's own GPU expert compute. Accepts a uniform non-negative
+        # int or a per-layer spec ("0-16:98,17-23:142,...", list[int], or dict[int, int]).
+        # Mutually exclusive with moe_cpu_offload. Layer-split mode only; requires mul1 experts
+        split_env = os.environ.get("EXL3_MOE_CPU_SPLIT")
+        self.moe_cpu_split = parse_moe_cpu_split(split_env) if split_env is not None and split_env.strip() != "" else 0
         # Per-component override for draft / MTP heads sharing this config; None inherits
         # moe_cpu_split, 0 keeps the draft/MTP experts on GPU
         draft_split_env = os.environ.get("EXL3_DRAFT_MOE_CPU_SPLIT")
-        self.draft_moe_cpu_split = int(draft_split_env) if draft_split_env is not None else None
+        self.draft_moe_cpu_split = (
+            parse_moe_cpu_split(draft_split_env)
+            if draft_split_env is not None and draft_split_env.strip() != ""
+            else None
+        )
         # Pinned expert arena for the CPU worker: the worker's expert weights live in
         # shared chunks the parent maps and page-locks, so streamed prefill DMAs expert blocks
         # straight out of the arena and the per-layer split can promote experts into spare GPU

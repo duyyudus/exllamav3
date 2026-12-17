@@ -649,7 +649,19 @@ class Model(Model_TPMixin, Model_LSMixin):
             # instead of holding up the first offloaded layer. It idles if no layer ends up
             # offloaded; unload shuts it down either way
             ip = self.config.infer_params
-            if int(getattr(ip, "moe_cpu_split", 0) or 0) or int(getattr(ip, "moe_cpu_offload", 0) or 0):
+            from .config import is_moe_cpu_split_enabled
+            comp = getattr(self, "component", "text")
+            active_split = (
+                getattr(ip, "moe_cpu_split", 0)
+                if (comp == "text" or getattr(ip, "draft_moe_cpu_split", None) is None)
+                else getattr(ip, "draft_moe_cpu_split", 0)
+            )
+            active_offload = (
+                getattr(ip, "moe_cpu_offload", 0)
+                if comp == "text"
+                else getattr(ip, "draft_moe_cpu_offload", 0)
+            )
+            if is_moe_cpu_split_enabled(active_split) or int(active_offload or 0):
                 from .moe_cpu_host import MoeCpuHost
                 MoeCpuHost.for_config(self.config)._spawn()
 
@@ -738,8 +750,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                     # requested offload would be dropped without notice and every expert would land
                     # in VRAM
                     ip = self.config.infer_params
+                    from .config import is_moe_cpu_split_enabled
                     cpu_modes = [name for name, value in (
-                        ("moe_cpu_split", getattr(ip, "moe_cpu_split", 0)),
+                        ("moe_cpu_split", is_moe_cpu_split_enabled(getattr(ip, "moe_cpu_split", 0))),
+                        ("draft_moe_cpu_split", is_moe_cpu_split_enabled(getattr(ip, "draft_moe_cpu_split", None))),
                         ("moe_cpu_offload", getattr(ip, "moe_cpu_offload", 0)
                             if getattr(self, "component", "text") == "text"
                             else getattr(ip, "draft_moe_cpu_offload", 0)),

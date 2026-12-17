@@ -7,6 +7,7 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -172,8 +173,10 @@ struct GatherPool
     std::condition_variable cv_done;
     GatherCtx* ctx = nullptr;
     std::vector<std::pair<int64_t, int64_t>> tasks;   // uid-index spans [i0, i1)
-    size_t next = 0;
-    size_t pending = 0;
+    size_t n_tasks = 0;
+    std::atomic<size_t> next { 0 };
+    size_t active_workers = 0;
+    bool busy = false;
     bool started = false;
     std::mutex call_mx;
 
@@ -204,13 +207,22 @@ struct GatherPool
         std::unique_lock<std::mutex> lk(mx);
         while (true)
         {
-            cv_work.wait(lk, [&] { return next < tasks.size(); });
-            auto span = tasks[next++];
+            cv_work.wait(lk, [&] { return busy && next.load(std::memory_order_relaxed) < n_tasks; });
             GatherCtx* c = ctx;
+            const auto* tp = tasks.data();
+            size_t nt = n_tasks;
+            ++active_workers;
             lk.unlock();
-            read_span(c, span.first, span.second);
+
+            while (true)
+            {
+                size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= nt) break;
+                read_span(c, tp[idx].first, tp[idx].second);
+            }
+
             lk.lock();
-            if (--pending == 0)
+            if (--active_workers == 0)
                 cv_done.notify_all();
         }
     }
@@ -228,23 +240,29 @@ struct GatherPool
         }
         ctx = c;
         tasks.swap(new_tasks);
-        next = 0;
-        pending = tasks.size();
+        n_tasks = tasks.size();
+        next.store(0, std::memory_order_relaxed);
+        busy = true;
         cv_work.notify_all();
-        // The caller drains the queue too: page-cache-warm gathers (~us per read) then finish
-        // in-line instead of stalling ~100us on worker wake/sleep latency, while cold gathers
-        // still fan out across whichever workers wake in time
-        while (next < tasks.size())
+        // The caller drains the queue lock-free too: page-cache-warm gathers (~us per read)
+        // finish in-line without stalling on sleeping workers, while cold gathers fan out
+        // across whichever workers wake in time.
+        const auto* tp = tasks.data();
+        size_t nt = n_tasks;
+        lk.unlock();
+
+        while (true)
         {
-            auto span = tasks[next++];
-            lk.unlock();
-            read_span(c, span.first, span.second);
-            lk.lock();
-            if (--pending == 0)
-                cv_done.notify_all();
+            size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= nt) break;
+            read_span(c, tp[idx].first, tp[idx].second);
         }
-        cv_done.wait(lk, [&] { return pending == 0; });
+
+        lk.lock();
+        busy = false;
+        cv_done.wait(lk, [&] { return active_workers == 0; });
         tasks.clear();
+        n_tasks = 0;
         ctx = nullptr;
     }
 };
@@ -301,11 +319,18 @@ void ngram_gather_cpu
         return;
     }
 
-    // One span task per run keeps every cold read in flight at once; past ~64 runs, group
-    // whole runs into span tasks so the queue overhead stays negligible (a worker issues its
-    // group's runs sequentially -- pool-width reads still in flight)
+    // One span task per run keeps every cold decode read in flight at once; for prefill-sized
+    // gathers, cap each task at 32 runs (lock-free atomic stealing) so all worker threads sweep
+    // one narrow sliding LBA window in lockstep (maximizing DRAM-less NVMe HMB L2P cache reuse)
+    // instead of hammering 32 wide bands across tens of GiB simultaneously.
     std::vector<std::pair<int64_t, int64_t>> tasks;
-    size_t group = (n_runs + 63) / 64;
+    size_t max_group = 32;
+    if (const char* env = std::getenv("EXL3_NGRAM_GATHER_STEP"))
+    {
+        long v = std::strtol(env, nullptr, 10);
+        if (v > 0) max_group = (size_t) v;
+    }
+    size_t group = std::min<size_t>((n_runs + 63) / 64, max_group);
     tasks.reserve((n_runs + group - 1) / group);
     for (size_t r = 0; r < n_runs; r += group)
     {

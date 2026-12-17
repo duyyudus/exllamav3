@@ -166,8 +166,10 @@ class DSparkAttention(DSV4Attention):
         return plan
 
 
-    def write_state_rows(self, rsg, plan: list, kv: torch.Tensor):
-        """Write this layer's rows (bsz, s, head_dim) per plan_state_rows into its ring"""
+    def write_state_rows(self, rsg, plan: list, kv: torch.Tensor, skip: int = 0):
+        """Write this layer's rows (bsz, s, head_dim) per plan_state_rows into its ring.
+        When `skip > 0`, `kv` holds rows starting at offset `skip` of each original sequence
+        (leading rows discarded by every active row's ring rebase were cropped pre-transfer)."""
         rsl = self._get_rsl(rsg[0], (self.layer_idx, 0))
         for i, p in enumerate(plan):
             if p is None:
@@ -175,11 +177,13 @@ class DSparkAttention(DSV4Attention):
             slot, pos0, n, offset, shift, n_keep, n_from_ring = p
             ring = rsl.ring[slot]
             if shift == 0:
+                assert skip == 0, "DSpark: non-zero skip with shift == 0"
                 ring[offset : offset + n].copy_(kv[i, :n])
                 continue
             if n_from_ring > 0:
                 ring[:n_from_ring].copy_(ring[offset - n_from_ring : offset].clone())
-            ring[n_from_ring : n_keep].copy_(kv[i, n - (n_keep - n_from_ring) : n])
+            take = n_keep - n_from_ring
+            ring[n_from_ring : n_keep].copy_(kv[i, n - skip - take : n - skip])
 
 
     @staticmethod

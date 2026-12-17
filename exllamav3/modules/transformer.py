@@ -6,6 +6,7 @@ from ..util.device_copy import to_device
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
 from .hyperconnections import HyperConnection, hc_flush
+from ..cache.dsa import mark_written
 from ..util import profile_opt
 
 class TransformerBlock(Module):
@@ -250,6 +251,11 @@ class TransformerBlock(Module):
                 x_ = x_.half()
                 x_.clamp_(-65504.0, 65504.0)
                 s.append(x_)
+            if x_.device.type == "cuda":
+                evs = params.get("export_state_events")
+                if evs is None:
+                    evs = params["export_state_events"] = []
+                evs.append(mark_written(x_.device))
 
         if self.layer_scalar_f is not None:
             x *= self.layer_scalar_f

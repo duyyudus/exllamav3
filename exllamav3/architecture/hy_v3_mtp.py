@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 class HyV3MTPModel(Model):
 
+    mtp_uses_text_layer_indices = True
+
     def __init__(
         self,
         config: HyV3Config,

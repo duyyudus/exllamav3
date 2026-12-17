@@ -21,6 +21,8 @@ class BailingHybridMTPModel(Model):
     consumes is the trunk's POST-final-norm state, and the clamp lists do not reach it.
     """
 
+    mtp_uses_text_layer_indices = True
+
     def __init__(
         self,
         config: BailingHybridConfig,

@@ -1697,6 +1697,7 @@ class Job:
                 params = {
                     "block_table": params["block_table"],
                     "cache_seqlens": params["cache_seqlens"],
+                    "export_state_events": params.get("export_state_events"),
                     "recurrent_states": [self.recurrent_state.draft] if self.recurrent_state is not None
                                         and self.recurrent_state.draft is not None else None,
                 }

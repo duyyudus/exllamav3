@@ -27,6 +27,8 @@ class GlmMoeDsaMTPModel(Model):
     (self-consistent, and identical below index_topk context).
     """
 
+    mtp_uses_text_layer_indices = True
+
     def __init__(
         self,
         config: GlmMoeDsaConfig,
