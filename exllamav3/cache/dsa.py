@@ -94,7 +94,7 @@ class CacheLayer_dsa(CacheLayer):
         self.pool_idx = None
         self.device = None
         self._slot_bt = None
-        # Local attention (Model.load attn_device = "local"): copies of the pools on the devices of the readers that
+        # Local attention: copies of the pools on the devices of the readers that
         # loaded elsewhere, with the number of readers on each. Page-major like the pools and listed in
         # get_tensors(), so every page operation (copy_page, defragmentation, the CPU tier) moves them too; the rows
         # a forward appends reach them through pull_rows

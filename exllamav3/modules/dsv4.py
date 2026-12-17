@@ -393,7 +393,8 @@ class DSV4Attention(Module):
         """
         V4.1 sharing (DeepSeek-V4.1): runs of layers read one compressed pool and one top-k selection.
         kv_source: the layer whose pool this one attends over (itself: it compresses; another: it
-        reads that layer's pool through kv_owner, the module, and must load on its device). indexer_mode:
+        reads that layer's pool through kv_owner, replicating it onto this layer's device when a
+        layer split places them apart). indexer_mode:
         "full" scores its own selection (an index source; V4 CSA layers), "shared" takes the latest
         source's, None attends densely. Index sources of a pool owner key the indexer from the pooled
         latent (indexer.wk / k_norm) instead of a second compressor. candidate_mode: "source" publishes
@@ -459,10 +460,8 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
-        # Local attention (Model.load attn_device = "local"): this layer runs on its block's device, reading a pool
-        # owned on another device through a replica there, and selections / candidate blocks from other devices
-        # through pull_tensor. Set by the split loader
-        self.split_local = False
+        # Local attention: when a layer split loads this reader on a different device than its kv_owner,
+        # load() allocates a replica of the owner's pool here and records that device for unload()
         self._replica_device = None
 
         if num_q_heads == 0:
@@ -675,7 +674,7 @@ class DSV4Attention(Module):
 
         # (During conversion the owner is already unloaded and its pool arrives through the preserved params)
         if self.kv_owner is not None and self.kv_owner.device is not None and \
-            torch.device(self.kv_owner.device) != torch.device(device) and self.split_local:
+            torch.device(self.kv_owner.device) != torch.device(device):
             added = []
             try:
                 for cl in self.kv_owner.cache_layers:
@@ -688,13 +687,6 @@ class DSV4Attention(Module):
                     cl.drop_replica(device)
                 raise
             self._replica_device = torch.device(device)
-        elif self.kv_owner is not None and self.kv_owner.device is not None and \
-            torch.device(self.kv_owner.device) != torch.device(device):
-            raise RuntimeError(
-                f"{self.key}: reads the compressed KV pool of layer {self.kv_source} ({self.kv_owner.key}), which "
-                f"loaded on {self.kv_owner.device}; a split has to keep every layer of a pool group on one device "
-                f"(V4.1 groups start at the kv_source_layer_ids). Adjust the split (-gs) or offload experts (-mcl)"
-            )
         if self.idx_wk is not None:
             # V4.1 compressor: no position bias, and the latent leaves the compress kernel unrotated so
             # the index key can be taken from it; both are rotated in _indexer_keys
@@ -1363,26 +1355,34 @@ class DSV4Attention(Module):
         # sources select inside them. True in the mask = dropped block
         bs = self.candidate_block_size
         mode = self.candidate_mode if ec > self.candidate_topk_blocks * bs else None
-        cand = cand_idx = None
+        cand_idx = None
         if mode == "source":
-            if self.split_local:
-                # Local attention: the kept blocks as indices (-1: dropped), not the mask. The readers on other
-                # devices copy them, and every reader rebuilds its slabs' rows of the mask from them: a fixed
-                # size per chunk, where the mask grows with the context
-                shared["cand_idx"] = cand_idx = torch.empty((seq, self.candidate_topk_blocks), dtype = torch.int32, device = x.device)
-                shared["cand_cols"] = ec // bs + 1
-            else:
-                shared["cand"] = cand = torch.ones((seq, ec // bs + 1), dtype = torch.bool, device = x.device)
-        elif mode == "use" and "cand_idx" in shared:
-            cand_idx = shared["cand_idx"]
-            if cand_idx.device != x.device:
-                if "cand_written" in shared:
-                    cand_idx = self._local_copy(shared, "cand_idx", cand_idx, shared["cand_written"], x.device)
-                else:
-                    cand_idx = to_device(cand_idx, x.device)
+            # Kept blocks as indices (-1: dropped), fixed size per chunk regardless of context;
+            # readers on other devices copy them and rebuild each slab's rows of the mask from them
+            shared["cand_idx"] = cand_idx = torch.empty((seq, self.candidate_topk_blocks), dtype = torch.int32, device = x.device)
+            shared["cand_cols"] = ec // bs + 1
         elif mode == "use":
-            # Preserved from the source layer's conversion pass; a resumed job holds it on the host
-            shared["cand"] = cand = to_device(shared["cand"], x.device)
+            if "cand_idx" in shared:
+                cand_idx = shared["cand_idx"]
+                if cand_idx.device != x.device:
+                    if "cand_written" in shared:
+                        cand_idx = self._local_copy(shared, "cand_idx", cand_idx, shared["cand_written"], x.device)
+                    else:
+                        # Preserved from the source layer's conversion pass; a resumed job holds it on the host
+                        shared["cand_idx"] = cand_idx = to_device(cand_idx, x.device)
+            else:
+                # Compatibility with older conversion checkpoints that preserved the dense boolean mask
+                # ("cand": True = dropped, False = kept). Convert once to cand_idx / cand_cols.
+                cand = to_device(shared.pop("cand"), x.device)
+                kept = ~cand
+                k_blk = min(
+                    cand.shape[1],
+                    max(self.candidate_topk_blocks, int(kept.sum(dim = 1).max().item()) if cand.shape[0] else 0),
+                )
+                top = kept.to(torch.int8).topk(k_blk, dim = 1)
+                cand_idx = top.indices.to(torch.int32).masked_fill_(top.values == 0, -1)
+                shared["cand_idx"] = cand_idx
+                shared["cand_cols"] = cand.shape[1]
         k = min(self.index_topk, ec)
         K_pad = -(-k // 32) * 32
         indices = torch.empty((seq, K_pad), dtype = torch.int32, device = x.device)
@@ -1391,16 +1391,13 @@ class DSV4Attention(Module):
             sel, ninf = indices[r0:r1], -float("inf")
             if mode == "use":
                 # A row selects inside its candidate blocks: score only the blocks any row of the slab
-                # kept, then map the selection back to pool entry ids
-                if cand is not None:
-                    drop = cand[r0:r1]
-                else:
-                    # The same rows of the mask, from the indices (invalid ones land in a spare column)
-                    nb = shared["cand_cols"]
-                    ci = cand_idx[r0:r1]
-                    drop = torch.ones((r1 - r0, nb + 1), dtype = torch.bool, device = x.device)
-                    drop.scatter_(1, torch.where(ci < 0, nb, ci).long(), False)
-                    drop = drop[:, :nb]
+                # kept, then map the selection back to pool entry ids. Rebuild this slab's rows of the
+                # mask from the indices (invalid ones land in a spare column)
+                nb = shared["cand_cols"]
+                ci = cand_idx[r0:r1]
+                drop = torch.ones((r1 - r0, nb + 1), dtype = torch.bool, device = x.device)
+                drop.scatter_(1, torch.where(ci < 0, nb, ci).long(), False)
+                drop = drop[:, :nb]
                 ent = ((~drop).any(dim = 0).nonzero() * bs + torch.arange(bs, device = x.device)).flatten()
                 ent = ent[ent < ec]
                 rows = ent if block_table is None else block_table.reshape(-1)[ent // epp].long() * epp + ent % epp
@@ -1422,10 +1419,7 @@ class DSV4Attention(Module):
                 last = ((pos0 + 1 + torch.arange(r0, r1, device = x.device)) // self.compress_rate - 1).clamp_(min = 0)
                 top = blk.scatter_(1, last.unsqueeze(1) // bs, float("inf")).topk(self.candidate_topk_blocks, dim = 1)
                 # unreachable blocks (score -inf) stay dropped
-                if cand is not None:
-                    cand[r0:r1].scatter_(1, top.indices, top.values == ninf)
-                else:
-                    cand_idx[r0:r1].copy_(torch.where(top.values == ninf, -1, top.indices))
+                cand_idx[r0:r1].copy_(torch.where(top.values == ninf, -1, top.indices))
             ext.dsa_topk(scores, sel, k, None, 0)
 
         # Row slabs bound the transient score matrix (selection is per row); the last slab absorbs
@@ -1489,6 +1483,8 @@ class DSV4Attention(Module):
                 assert not self.tp_mode, "DSV4Attention: TP forward requires a block table"
                 sbt = kl.slot_bt(rsg[0].cache.num_slots)
                 bt = sbt[[rsg[i].slot for i in range(bsz)]]
+                if torch.device(bt.device) != torch.device(self.device):
+                    bt = to_device(bt, self.device)
             if dsa_debug_bounds:
                 bmax, bmin = int(bt.max()), int(bt.min())
                 assert 0 <= bmin and bmax < kl.num_pages, \
@@ -2015,15 +2011,22 @@ class DSV4Attention(Module):
                 ext.dsv4_pool_quant_scatter(
                     stage, kl.pool_c_view(), kl.pool_s.view(-1, kl.G), pool_r_flat,
                     bt_row, pos0, None, m, seq, epp)
-            if kl.replicas and ec > pos0 // m:
-                # Readers on other devices copy this forward's rows into their replicas (pull_rows)
-                ents = torch.arange(pos0 // m, ec, device = device)
-                wrows = bt_row[0, ents // epp].long() * epp + ents % epp
+            if kl.replicas:
                 sh = params.setdefault("dsv4_shared", {}).setdefault(slot, {})
-                sh.setdefault("rows", {})[self.layer_idx] = (wrows, mark_written(device))
+                rows_map = sh.setdefault("rows", {})
+                pulled = sh.get("rows_pulled")
+                if pulled is not None:
+                    pulled.difference_update({k for k in pulled if k[0] == self.layer_idx})
+                if ec > pos0 // m:
+                    # Readers on other devices copy this forward's rows into their replicas (pull_rows)
+                    ents = torch.arange(pos0 // m, ec, device = device)
+                    wrows = bt_row[0, ents // epp].long() * epp + ents % epp
+                    rows_map[self.layer_idx] = (wrows, mark_written(device))
+                else:
+                    rows_map.pop(self.layer_idx, None)
             pool_len = ec
         elif self.kv_source is not None:
-            if self.split_local and kl.device is not None and torch.device(kl.device) != torch.device(device):
+            if kl.device is not None and torch.device(kl.device) != torch.device(device):
                 kl = self._local_pool(kl, params, slot, pos0, ec, bt_row, device)
             assert kl.pool_r.device == device, f"{self.key}: shared pool on another device"
             dense_m, epp, pool_len = self.compress_rate, kl.epp, ec
@@ -2035,15 +2038,20 @@ class DSV4Attention(Module):
         if topk_regime:
             sh = params.setdefault("dsv4_shared", {}).setdefault(slot, {})
             if self.indexer_mode == "full":
+                moved = sh.get("moved")
+                if moved is not None:
+                    drop_keys = ("topk", "cand_idx") if self.candidate_mode == "source" else ("topk",)
+                    for mk in [k for k in moved if k[0] in drop_keys]:
+                        del moved[mk]
                 sh["topk"] = self._indexer_topk(
                     x, params, q_res, kl.pool_idx.view(-1, kl.D_i), ec, pos0, q_idx_pre,
                     block_table = bt_row, epp = epp, shared = sh)
-                if self.split_local:
+                if not self.tp_mode:
                     sh["topk_written"] = mark_written(device)
                     if self.candidate_mode == "source":
                         sh["cand_written"] = sh["topk_written"]
             indices, k_len = sh["topk"]
-            if self.split_local and indices.device != device:
+            if indices.device != device:
                 indices = self._local_copy(sh, "topk", indices, sh["topk_written"], device)
 
         qc = None

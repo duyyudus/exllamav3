@@ -291,6 +291,15 @@ def test_plan_declines_a_layer_with_a_part_on_another_device():
     assert PrefillPipeline.plan(m, None) is None
 
 
+def test_plan_declines_prefetch_ids_past_first_stage():
+    m = plan_model(["cuda:0", "cuda:1"])
+    m.fwd_modules[1] = (module("cuda:1", SimpleNamespace(device = "cuda:1", caps = {"prefetch_ids": True})), 0, 1)
+    assert PrefillPipeline.plan(m, None) is None
+    m_first = plan_model(["cuda:0", "cuda:1"])
+    m_first.fwd_modules[0] = (module("cuda:0", SimpleNamespace(device = "cuda:0", caps = {"prefetch_ids": True})), 0, 0)
+    assert PrefillPipeline.plan(m_first, None) is not None
+
+
 def test_plan_declines_a_ring_state_without_a_layer_on_the_first_device():
     ring = SimpleNamespace(guaranteed_rollback = 256)
     m = plan_model(["cuda:0", "cuda:1"])

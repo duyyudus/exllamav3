@@ -1067,43 +1067,16 @@ random floats there and back, checked on the host) and, if the probe fails, ever
 between that pair bounces through system memory, with a warning printed once. Set to `1`: always
 bounce, no probing. Set to `0`: always copy directly, no probing.
 
-### `EXL3_DS_FAIR_LOCK` (default: `0`)
+### Local attention for DeepSeek-V4.1 (always on in layer splits)
 
-Pipelined prefill over a pinned attention device (DeepSeek-V4.1 split loads): the lock that every
-device's thread takes to launch work on the attention device is handed to waiters in arrival
-order. Without it, the first device's thread, which takes the lock once per module, can take it
-straight back after each release and run a whole chunk's modules while the other devices'
-attention calls wait (up to about a second each). Read per acquisition. Measured on a 5-GPU split
-with two USB4-attached cards: 13K-token prefill +16%, 64K +9%; together with
-`EXL3_DS_ATTN_STAGE`, +22% and +26%. Output identical.
-
-### `EXL3_DS_ATTN_STAGE` (default: `0`)
-
-Same setting: a later device's attention call moves its input and output through pinned host
-buffers instead of peer copies. Between GPUs without peer access a peer copy runs on the source
-device's stream behind a two-way barrier, so returning an attention output to a device on a slow
-link held the attention device's only stream for the whole transfer (26 ms for 84 MB on a USB4
-card), and the input crossing made it wait as well. Staged, the slow hops run on the calling
-device's own stream (the send before the lock is taken) and the attention device only does its
-fast hops. Same bytes, so the same result. Read per call. Costs two pinned buffers per device
-(80 and 40 MiB for DeepSeek-V4.1 at 4096-token chunks, about 192 MiB of pinned host RAM once
-PyTorch's pinned allocator rounds them up to powers of two).
-
-### Local attention: `attn_device = "local"` (load option, not a variable)
-
-`EXL3_DS_FAIR_LOCK` and `EXL3_DS_ATTN_STAGE` only apply while DeepSeek-V4.1's attention layers are
-pinned to one device, which a split load does by default because later layers read the KV pools,
-index selections and candidate blocks of earlier ones. `Model.load(attn_device = "local")`
-(`--attn_device local` in model_init) pins nothing: each attention layer loads with its block, a
-pool read on other devices keeps a replica on each of them (page-major like the pool, so page
-copies, defragmentation and the host tiers move it too), and the rows each forward appends, the
-selections and the candidate masks reach those devices through pinned host memory, each once per
-device and chunk. Prefill then takes the stock pipeline depth and no attention lock. Costs VRAM on
-the reading devices (the layer-20 pool replica is 640 MiB at a 524,288-token cache, plus the
-attention weights and transients that move off the first device), so a split may need more CPU
-experts. Results differ from the pinned layout in rounding, since attention runs on other GPUs.
-Measured on the 5-GPU split above with 88 instead of 76 CPU experts: 13K-token prefill +13%,
-64K +16%, decode unchanged.
+In a multi-GPU layer split, every DeepSeek-V4.1 attention layer stays on its own block's GPU. Each
+device that holds readers of an earlier layer's shared KV pool keeps a replica of that pool
+(page-major like the pool, so page copies, defragmentation and the host tiers move it too), and the
+rows each forward appends, the index selections and the candidate block indices reach those devices
+through pinned host memory, each once per device and chunk. Prefill runs with the standard pipeline
+depth (`num_devices + 1`, overrideable with `EXL3_DS_PIPELINE_DEPTH`) and no cross-GPU attention lock.
+Replicas cost VRAM on reading devices (the layer-20 pool replica is 640 MiB at a 524,288-token FP16
+cache). Single-GPU and tensor-parallel loads allocate no replicas.
 
 ### `EXLLAMA_MASTER_ADDR` (default: `127.0.0.1`), `EXLLAMA_MASTER_PORT` (default: auto)
 
