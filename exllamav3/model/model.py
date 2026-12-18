@@ -362,6 +362,18 @@ class Model(Model_TPMixin, Model_LSMixin):
                 if states:
                     for r in states:
                         cache.release_state(r)
+        if max_batch_size > 1 and not self.loaded_tp:
+            try:
+                from ..modules.dsv4 import warmup_batched_attention
+                warmup_batched_attention(
+                    self,
+                    cache = cache,
+                    max_batch_size = max_batch_size,
+                    num_draft_tokens = max(max_q_len - 1, 0),
+                )
+            except Exception as e:
+                failures.append("batched attention warmup")
+                print(f" !! Warmup pass failed (batched attention warmup): {e!r}")
         if verbose:
             print(f" -- Warmup: {n_passes - len(failures)}/{n_passes} passes in {time.time() - t0:.2f} s")
         return failures

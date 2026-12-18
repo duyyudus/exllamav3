@@ -2289,3 +2289,515 @@ class DSV4Attention(Module):
             return out
         return self._project_o_grouped(out.unsqueeze(1), params, out_dtype)
 
+
+def _iter_model_modules(model):
+    """Yield every Module in model.modules (including nested submodules) without duplicates."""
+    if model is None:
+        return
+    seen = set()
+    for top in getattr(model, "modules", None) or ():
+        try:
+            items = list(top)
+        except TypeError:
+            items = [top]
+        for m in items:
+            mid = id(m)
+            if mid not in seen:
+                seen.add(mid)
+                yield m
+
+
+def _mgemm_bucket(r: int) -> int:
+    """exl3_gemm.cu autotune M bucket: <=16 via roundup_pow2, >16 via ceil(m/16)*16."""
+    r = max(int(r), 1)
+    return (1 << (r - 1).bit_length()) if r <= 16 else ((r + 15) // 16) * 16
+
+
+def _reachable_batched_shapes(
+    max_batch_size: int,
+    num_draft_tokens: int = 0,
+    hybrid_draft_tokens: int = 0,
+    dynamic_draft: bool = False,
+    draft_max_rows: int = 0,
+) -> tuple[list[int], list[int]]:
+    """Derive reachable (exl3_mgemm row buckets <=32, MULTIROW step widths <=16) across bsz >= 2."""
+    max_b = max(int(max_batch_size), 1)
+    if max_b <= 1:
+        return [], []
+    num_draft = max(int(num_draft_tokens or 0), 0)
+    hyb_draft = max(int(hybrid_draft_tokens or 0), 0)
+    row_cap = max(int(draft_max_rows or 0), 0)
+    seq_set: set[int] = set()
+    mgemm_buckets: set[int] = set()
+    for b in range(2, max_b + 1):
+        s_for_b = {1}
+        if num_draft > 0:
+            w_reg = min(num_draft, max(0, row_cap // b - 1)) if row_cap > 0 else num_draft
+            if w_reg > 0:
+                if dynamic_draft:
+                    s_for_b.update(range(2, w_reg + 2))
+                else:
+                    s_for_b.add(1 + w_reg)
+        if hyb_draft > 0:
+            w_hyb = min(hyb_draft, max(0, row_cap // b - 1)) if row_cap > 0 else hyb_draft
+            if w_hyb > 0:
+                s_for_b.add(1 + w_hyb)
+        for s in s_for_b:
+            if s <= 16:
+                seq_set.add(s)
+                r = b * s
+                if r <= 32:
+                    mgemm_buckets.add(_mgemm_bucket(r))
+    return sorted(mgemm_buckets), sorted(seq_set)
+
+
+def _reachable_dspark_rows(
+    max_batch_size: int,
+    block_size: int,
+    num_draft_tokens: int = 0,
+    draft_max_rows: int = 0,
+) -> list[int]:
+    """Deduplicated DSpark wo_a_multi row counts (R = b * block_size <= 32) by exl3_mgemm M bucket."""
+    max_b = max(int(max_batch_size), 1)
+    if max_b <= 1 or block_size <= 0:
+        return []
+    num_draft = max(int(num_draft_tokens or 0), 0)
+    row_cap = max(int(draft_max_rows or 0), 0)
+    rows = []
+    seen_mb = set()
+    for b in range(2, max_b + 1):
+        if num_draft > 0 and row_cap > 0:
+            w = min(num_draft, max(0, row_cap // b - 1))
+            if w <= 0:
+                continue
+        r = b * block_size
+        if r > 32:
+            break
+        mb = _mgemm_bucket(r)
+        if mb not in seen_mb:
+            seen_mb.add(mb)
+            rows.append(r)
+    return rows
+
+
+def _draft_model_variable_width(draft_model) -> bool:
+    """True when the drafter can truncate its draft below the requested window natively
+    (e.g. DSpark's confidence head sets params['draft_confidence_len'] independently of
+    Generator.dynamic_draft)."""
+    if draft_model is None:
+        return False
+    caps = getattr(draft_model, "caps", None) or {}
+    if caps.get("variable_draft_length"):
+        return True
+    thr = getattr(draft_model, "draft_conf_threshold", 0)
+    return bool(thr is not None and thr > 0)
+
+
+def _reachable_indexer_strides(m: DSV4Attention, cache) -> list[int]:
+    """Power-of-2 S_stride values reachable by _dsa_indexer_fewq_kernel for layer m."""
+    import triton
+    cr = max(int(m.compress_rate if m.kv_source is not None else 1), 1)
+    min_ec = (int(m.index_topk) + 1) if m.indexer is None else 1
+    min_stride = max(128, triton.next_power_of_2(triton.cdiv(min_ec, 128) * 128))
+    if cache is not None and getattr(cache, "max_num_tokens", None):
+        max_ec = max(1, int(cache.max_num_tokens) // cr)
+    else:
+        max_ec = max(min_ec, 4096)
+    if m.candidate_mode == "use":
+        # Above candidate_topk_blocks * candidate_block_size, production uses dsa_indexer_cand_scores.
+        cand_limit = int(m.candidate_topk_blocks) * int(m.candidate_block_size)
+        if cand_limit > 0:
+            max_ec = min(max_ec, cand_limit)
+    if max_ec < min_ec:
+        return []
+    max_stride = max(min_stride, triton.next_power_of_2(triton.cdiv(max_ec, 128) * 128))
+    strides = []
+    s = min_stride
+    while s <= max_stride:
+        strides.append(s)
+        s *= 2
+    return strides
+
+
+@torch.inference_mode()
+def warmup_batched_attention(
+    model,
+    draft_model = None,
+    *,
+    cache = None,
+    max_batch_size: int = 4,
+    num_draft_tokens: int = 0,
+    hybrid_draft_tokens: int = 0,
+    dynamic_draft: bool = False,
+    draft_max_rows: int = 0,
+) -> dict:
+    """
+    Pre-warm batched (bsz >= 2) DSV4Attention and DSparkAttention exl3_mgemm autotune buckets
+    and MULTIROW Triton sparse-attention kernels at startup so the first concurrent requests do
+    not pay 1-2 s per-GPU autotuning or cubin-loading stalls.
+
+    Read-only with respect to KV cache, recurrent state, and CPU MoE histograms; uses tiny
+    temporary buffers, removes any warmup-only entries added to g_tensor_cache after
+    synchronizing, and calls torch.cuda.empty_cache() so startup warmup leaves ~0 persistent
+    VRAM delta. Deduplicates by (device, shape) so each unique GEMM/kernel signature runs once
+    per GPU regardless of layer count. Safe no-op when max_batch_size <= 1 or no CUDA DSV4
+    layers exist.
+    """
+    cache_before = set(g_tensor_cache.cache.keys())
+    touched_devs: set[int] = set()
+    try:
+        stats = _warmup_batched_attention_impl(
+            model,
+            draft_model,
+            cache = cache,
+            max_batch_size = max_batch_size,
+            num_draft_tokens = num_draft_tokens,
+            hybrid_draft_tokens = hybrid_draft_tokens,
+            dynamic_draft = dynamic_draft,
+            draft_max_rows = draft_max_rows,
+            touched_devs = touched_devs,
+        )
+    finally:
+        for d_idx in sorted(touched_devs):
+            torch.cuda.synchronize(d_idx)
+        for k in [k for k in g_tensor_cache.cache if k not in cache_before]:
+            del g_tensor_cache.cache[k]
+        for d_idx in sorted(touched_devs):
+            with torch.cuda.device(d_idx):
+                torch.cuda.empty_cache()
+    return stats
+
+
+def _warmup_batched_attention_impl(
+    model,
+    draft_model = None,
+    *,
+    cache = None,
+    max_batch_size: int = 4,
+    num_draft_tokens: int = 0,
+    hybrid_draft_tokens: int = 0,
+    dynamic_draft: bool = False,
+    draft_max_rows: int = 0,
+    touched_devs: set[int] | None = None,
+) -> dict:
+    stats = {
+        "mgemm": 0,
+        "triton": 0,
+        "devices": [],
+        "row_buckets": [],
+        "seq_list": [],
+        "fewq_strides": [],
+    }
+    if max_batch_size <= 1 or not dsv4_batch_eager:
+        return stats
+    if getattr(model, "loaded_tp", False):
+        return stats
+
+    from .attention_fn.dsa_triton import dsa_attn, dsa_indexer_cand_scores, _dsa_indexer_fewq_kernel
+    from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
+    from .arch_specific.dspark import DSparkAttention
+    import triton
+
+    variable_draft = bool(dynamic_draft or _draft_model_variable_width(draft_model))
+    row_buckets, seq_list = _reachable_batched_shapes(
+        max_batch_size,
+        num_draft_tokens = num_draft_tokens,
+        hybrid_draft_tokens = hybrid_draft_tokens,
+        dynamic_draft = variable_draft,
+        draft_max_rows = draft_max_rows,
+    )
+    if touched_devs is None:
+        touched_devs = set()
+
+    seen_xfan = set()
+    seen_qfan = set()
+    seen_qb = set()
+    seen_woa = set()
+    seen_dsa = set()
+    seen_fewq = set()
+    seen_cand = set()
+    warmed_strides = set()
+
+    for m in _iter_model_modules(model):
+        if not isinstance(m, DSV4Attention) or isinstance(m, DSparkAttention):
+            continue
+        if m.num_q_heads == 0 or m.device is None:
+            continue
+        dev = torch.device(m.device)
+        if dev.type != "cuda":
+            continue
+        d_idx = dev.index or 0
+        touched_devs.add(d_idx)
+
+        with torch.cuda.device(dev):
+            if not m.x_fan_ready:
+                m._build_x_fan()
+            if not m.woa_multi_ready:
+                m._build_woa_multi()
+
+            # 1) x_fan exl3_mgemm across reachable batched row buckets (<= 32 rows)
+            if m.x_fan is not None:
+                f = m.x_fan
+                fkey = (d_idx, f["K"], f["mcg"], f["mul1"], tuple(f["ns"]), m.hidden_size)
+                if fkey not in seen_xfan:
+                    seen_xfan.add(fkey)
+                    for R in row_buckets:
+                        xf = torch.zeros((1, R, m.hidden_size), dtype = torch.half, device = dev)
+                        outs = [torch.empty((R, n), dtype = torch.half, device = dev) for n in f["ns"]]
+                        cptr = torch.tensor([o.data_ptr() for o in outs], dtype = torch.long, device = dev)
+                        ahad = torch.empty((len(outs), R, m.hidden_size), dtype = torch.half, device = dev)
+                        ext.exl3_mgemm(
+                            xf, f["trellis"], outs[0].view(1, R, -1), f["suh"], ahad, f["svh"],
+                            f["idx"], None, f["K"], -1, f["mcg"], f["mul1"], -1, -1, 0, 1,
+                            f["n"], cptr,
+                        )
+                        stats["mgemm"] += 1
+                    torch.cuda.synchronize(dev)
+
+            # 2) q_fan or qb_multi exl3_mgemm
+            if m.q_fan is not None:
+                f2 = m.q_fan
+                qkey = (d_idx, f2["K"], f2["mcg"], f2["mul1"], tuple(f2["ns"]), m.q_a.out_features)
+                if qkey not in seen_qfan:
+                    seen_qfan.add(qkey)
+                    for R in row_buckets:
+                        qr = torch.zeros((1, R, m.q_a.out_features), dtype = torch.half, device = dev)
+                        outs = [torch.empty((R, n), dtype = torch.half, device = dev) for n in f2["ns"]]
+                        cptr = torch.tensor([o.data_ptr() for o in outs], dtype = torch.long, device = dev)
+                        ahad = torch.empty((len(outs), R, m.q_a.out_features), dtype = torch.half, device = dev)
+                        ext.exl3_mgemm(
+                            qr, f2["trellis"], outs[0].view(1, R, -1), f2["suh"], ahad, f2["svh"],
+                            f2["idx"], None, f2["K"], -1, f2["mcg"], f2["mul1"], -1, -1, 0, 1,
+                            f2["n"], cptr,
+                        )
+                        stats["mgemm"] += 1
+                    torch.cuda.synchronize(dev)
+            elif m.qb_multi is not None and m._one_idx is not None:
+                mu = m.qb_multi
+                qkey = (d_idx, mu.K, mu.mcg, mu.mul1, mu.out_features, m.q_a.out_features)
+                if qkey not in seen_qb:
+                    seen_qb.add(qkey)
+                    for R in row_buckets:
+                        qr = torch.zeros((1, R, m.q_a.out_features), dtype = torch.half, device = dev)
+                        C = torch.empty((1, R, mu.out_features), dtype = torch.half, device = dev)
+                        ah = torch.empty((1, R, m.q_a.out_features), dtype = torch.half, device = dev)
+                        ext.exl3_mgemm(
+                            qr, mu.ptrs_trellis, C, mu.ptrs_suh, ah, mu.ptrs_svh,
+                            m._one_idx, None, mu.K, -1, mu.mcg, mu.mul1, -1, -1, 0, 1, None, None,
+                        )
+                        stats["mgemm"] += 1
+                    torch.cuda.synchronize(dev)
+
+            # 3) wo_a_multi exl3_mgemm
+            hpg = m.num_q_heads // m.o_groups
+            if m.wo_a_multi is not None:
+                mu = m.wo_a_multi
+                wkey = (d_idx, mu.K, mu.mcg, mu.mul1, m.o_groups, mu.out_features, hpg * m.head_dim)
+                if wkey not in seen_woa:
+                    seen_woa.add(wkey)
+                    for R in row_buckets:
+                        A = torch.zeros((m.o_groups, R, hpg * m.head_dim), dtype = torch.half, device = dev)
+                        C = torch.empty((m.o_groups, R, mu.out_features), dtype = torch.half, device = dev)
+                        ah = torch.empty_like(A)
+                        ext.exl3_mgemm(
+                            A, mu.ptrs_trellis, C, mu.ptrs_suh, ah, mu.ptrs_svh,
+                            m.woa_indices, None, mu.K, -1, mu.mcg, mu.mul1, -1, -1, 0, 1, None, None,
+                        )
+                        stats["mgemm"] += 1
+                    torch.cuda.synchronize(dev)
+
+            # 4) MULTIROW Triton split/combine attention kernels (dense & sparse pool regimes)
+            if m._rope_type_neg() is None:
+                continue
+            kl = None
+            if cache is not None and m.kv_source is not None and hasattr(cache, "layers"):
+                kl = cache.layers.get((m.kv_source, 0))
+            D = m.head_dim
+            D_r = m.rope_head_dim
+            D_c = D - D_r
+            epp = kl.epp if kl is not None else (PAGE_SIZE // m.compress_rate if m.kv_source is not None else 256)
+            qc_bits = kl.bits if (kl is not None and getattr(kl, "quant", False)) else 0
+            kp = -(-m.index_topk // 32) * 32 if m.indexer_mode is not None else 32
+            cr = m.compress_rate if m.kv_source is not None else 1
+            dense_modes = (True, False) if (m.kv_source is not None and m.indexer_mode is not None) else (True,)
+            for dense_pool in dense_modes:
+                for S in seq_list:
+                    dkey = (d_idx, m.num_q_heads, D_c, D_r, epp, 32 if dense_pool else kp,
+                            cr, qc_bits, m.o_groups, dense_pool, S)
+                    if dkey in seen_dsa:
+                        continue
+                    seen_dsa.add(dkey)
+                    B = 2
+                    R = B * S
+                    q_t = torch.zeros((R, m.num_q_heads, D), dtype = torch.half, device = dev)
+                    kv_t = torch.zeros((R, D), dtype = torch.half, device = dev)
+                    ring_t = torch.zeros((B, 16, D), dtype = torch.half, device = dev)
+                    bt_t = torch.zeros((B, 1), dtype = torch.int32, device = dev)
+                    if qc_bits > 0:
+                        pc_t = torch.zeros((1, epp, (D_c // 32) * qc_bits), dtype = torch.int32, device = dev)
+                        ps_t = torch.ones((1, epp, D_c // 32), dtype = torch.half, device = dev)
+                        qc_arg = (ps_t, qc_bits)
+                    else:
+                        pc_t = torch.zeros((1, epp, D_c), dtype = torch.half, device = dev)
+                        qc_arg = None
+                    pr_t = torch.zeros((1, epp, D_r), dtype = torch.half, device = dev)
+                    idx_t = None if dense_pool else torch.full((R, kp), -1, dtype = torch.int32, device = dev)
+                    z = torch.zeros((B,), dtype = torch.int32, device = dev)
+                    slots = torch.arange(B, dtype = torch.int32, device = dev)
+                    out_t = torch.empty((m.o_groups, R, hpg * D), dtype = torch.half, device = dev)
+                    dsa_attn(
+                        q_t, pc_t, pr_t, bt_t, sinks = m.sinks,
+                        ring = ring_t, kv_chunk = kv_t, win_len = m.sliding_window,
+                        indices = idx_t, compress_rate = cr, scale = m.sm_scale,
+                        derot_inv_freq = m._rope_type_neg(), groups = m.o_groups, group_major = True,
+                        page_size = epp, qc = qc_arg, out = out_t,
+                        multirow = dict(
+                            q_pos = z, win_floor = z, ring_beg = z, pool_len = z,
+                            k_len = z, slot_ids = slots, ring_stride = 16 * D, seq = S,
+                        ),
+                    )
+                    stats["triton"] += 1
+
+            # 5) Indexer kernels (MULTIROW=1): reachable S_stride powers of two + sync-free candidate
+            if m.indexer_mode == "full" and m.kv_source is not None:
+                Hi, Di = m.index_n_heads, m.index_head_dim
+                strides = _reachable_indexer_strides(m, cache)
+                for S in seq_list:
+                    todo = [
+                        st for st in strides
+                        if (d_idx, Hi, Di, cr, S, epp, st) not in seen_fewq
+                    ]
+                    if not todo:
+                        continue
+                    B = 2
+                    R = B * S
+                    qi_t = torch.zeros((R, Hi, Di), dtype = torch.half, device = dev)
+                    w_t = torch.zeros((R, Hi), dtype = torch.half, device = dev)
+                    ki_t = torch.zeros((epp, Di), dtype = torch.half, device = dev)
+                    sc_flat = torch.empty((R * max(todo),), dtype = torch.half, device = dev)
+                    bt_t = torch.zeros((B, 1), dtype = torch.int32, device = dev)
+                    z = torch.zeros((B,), dtype = torch.int32, device = dev)
+                    for s_stride in todo:
+                        seen_fewq.add((d_idx, Hi, Di, cr, S, epp, s_stride))
+                        warmed_strides.add(s_stride)
+                        sc_t = sc_flat[: R * s_stride].view(R, s_stride)
+                        args = (qi_t, w_t, ki_t, sc_t, z, R, z, z, bt_t, 1)
+                        def _i_consts(bn, _st = s_stride):
+                            return dict(
+                                H_i = Hi, H_pad = max(triton.next_power_of_2(Hi), 16), D_i = Di,
+                                S_stride = _st, compress_rate = cr,
+                                scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = bn,
+                                SEQ = S, MULTIROW = 1, EPP = epp,
+                                DEBUG_BOUNDS = 1 if dsa_debug_bounds else 0,
+                                DEBUG_PAGES = 1 if dsa_debug_bounds else 0,
+                            )
+                        idx_bn = pick_config(
+                            dev, "dsv4_indexer_fewq", (Hi, Di, cr, S, epp, s_stride),
+                            halving_ladder(128),
+                            lambda bn: shared_bytes(_dsa_indexer_fewq_kernel, args, **_i_consts(bn),
+                                                    num_warps = 8, num_stages = 2),
+                        )
+                        _dsa_indexer_fewq_kernel[(R, 1)](
+                            *args, **_i_consts(idx_bn), num_warps = 8, num_stages = 2,
+                        )
+                        stats["triton"] += 1
+
+            if m.indexer_mode == "full" and m.candidate_mode == "use" and seq_list:
+                ckey = (d_idx, m.index_n_heads, m.index_head_dim, m.candidate_block_size, cr, epp)
+                if ckey not in seen_cand:
+                    seen_cand.add(ckey)
+                    B = 2
+                    S = seq_list[0]
+                    R = B * S
+                    qi_t = torch.zeros((R, m.index_n_heads, m.index_head_dim), dtype = torch.half, device = dev)
+                    w_t = torch.zeros((R, m.index_n_heads), dtype = torch.half, device = dev)
+                    ki_t = torch.zeros((epp, m.index_head_dim), dtype = torch.half, device = dev)
+                    ci_t = torch.full((R, 16), -1, dtype = torch.int32, device = dev)
+                    m_cand = 16 * m.candidate_block_size
+                    cand_stride = max(128, triton.next_power_of_2(triton.cdiv(max(m_cand, 1), 128) * 128))
+                    cand_scores = torch.empty((R, cand_stride), dtype = torch.half, device = dev)
+                    bt_t = torch.zeros((B, 1), dtype = torch.int32, device = dev)
+                    z = torch.zeros((B,), dtype = torch.int32, device = dev)
+                    dsa_indexer_cand_scores(
+                        qi_t, w_t, ki_t, ci_t, m.candidate_block_size,
+                        z, cr, z, scores = cand_scores, block_table = bt_t, epp = epp, multirow_seq = S,
+                    )
+                    stats["triton"] += 1
+
+    # 6) DSparkAttention (MTP draft): batched wo_a_multi exl3_mgemm + MULTIROW NC_BLOCK dsa_attn
+    if draft_model is not None:
+        block_size = getattr(getattr(draft_model, "config", None), "dspark_block_size", 5) or 5
+        ds_rows = _reachable_dspark_rows(
+            max_batch_size,
+            block_size,
+            num_draft_tokens = num_draft_tokens,
+            draft_max_rows = draft_max_rows,
+        )
+        seen_ds_woa = set()
+        seen_ds_attn = set()
+        for m in _iter_model_modules(draft_model):
+            if not isinstance(m, DSparkAttention) or m.num_q_heads == 0 or m.device is None:
+                continue
+            dev = torch.device(m.device)
+            if dev.type != "cuda":
+                continue
+            d_idx = dev.index or 0
+            touched_devs.add(d_idx)
+            hpg = m.num_q_heads // m.o_groups
+            D = m.head_dim
+            D_r = m.rope_head_dim
+            D_c = D - D_r
+            with torch.cuda.device(dev):
+                if not m.woa_multi_ready:
+                    m._build_woa_multi()
+                if m.wo_a_multi is not None:
+                    mu = m.wo_a_multi
+                    wkey = (d_idx, mu.K, mu.mcg, mu.mul1, m.o_groups, mu.out_features, hpg * D)
+                    if wkey not in seen_ds_woa:
+                        seen_ds_woa.add(wkey)
+                        for R in ds_rows:
+                            A = torch.zeros((m.o_groups, R, hpg * D), dtype = torch.half, device = dev)
+                            C = torch.empty((m.o_groups, R, mu.out_features), dtype = torch.half, device = dev)
+                            ah = torch.empty_like(A)
+                            ext.exl3_mgemm(
+                                A, mu.ptrs_trellis, C, mu.ptrs_suh, ah, mu.ptrs_svh,
+                                m.woa_indices, None, mu.K, -1, mu.mcg, mu.mul1, -1, -1, 0, 1, None, None,
+                            )
+                            stats["mgemm"] += 1
+                        torch.cuda.synchronize(dev)
+                if m._rope_type_neg() is None:
+                    continue
+                akey = (d_idx, m.num_q_heads, D_c, D_r, m.o_groups)
+                if akey not in seen_ds_attn:
+                    seen_ds_attn.add(akey)
+                    B = 2
+                    R = B * block_size
+                    q_t = torch.zeros((R, m.num_q_heads, D), dtype = torch.half, device = dev)
+                    kv_t = torch.zeros((R, D), dtype = torch.half, device = dev)
+                    ring_t = torch.zeros((B, 16, D), dtype = torch.half, device = dev)
+                    pc0 = torch.zeros((1, D_c), dtype = torch.half, device = dev)
+                    pr0 = torch.zeros((1, D_r), dtype = torch.half, device = dev)
+                    bt0 = torch.zeros((B, 1), dtype = torch.int32, device = dev)
+                    z = torch.zeros((B,), dtype = torch.int32, device = dev)
+                    slots = torch.arange(B, dtype = torch.int32, device = dev)
+                    out_t = torch.empty((m.o_groups, R, hpg * D), dtype = torch.half, device = dev)
+                    dsa_attn(
+                        q_t, pc0, pr0, bt0, sinks = m.sinks,
+                        ring = ring_t, kv_chunk = kv_t, win_len = block_size,
+                        pool_len = 0, compress_rate = 1, scale = m.sm_scale,
+                        derot_inv_freq = m._rope_type_neg(), groups = m.o_groups, group_major = True,
+                        nc_block = True, out = out_t,
+                        multirow = dict(
+                            q_pos = z, win_floor = z, ring_beg = z, pool_len = z,
+                            k_len = z, slot_ids = slots, ring_stride = 16 * D, seq = block_size,
+                        ),
+                    )
+                    stats["triton"] += 1
+
+    for d_idx in sorted(touched_devs):
+        torch.cuda.synchronize(d_idx)
+    stats["devices"] = sorted(touched_devs)
+    stats["row_buckets"] = row_buckets if touched_devs else []
+    stats["seq_list"] = seq_list if touched_devs else []
+    stats["fewq_strides"] = sorted(warmed_strides)
+    return stats

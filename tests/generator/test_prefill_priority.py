@@ -260,3 +260,225 @@ def test_constructor_defaults_and_validation():
         make_real_generator(prefill_priority = True, prefill_slice = -1)
     with pytest.raises(AssertionError):
         make_real_generator(prefill_priority = True, decode_slice = 0)
+
+
+class FakePipeline:
+    """Deterministic pipeline stub with configurable per-chunk (stage0_s, drain_s) timings."""
+
+    def __init__(self, timings: dict[int, tuple[float, float]], clock: Clock):
+        self.timings = timings
+        self.clock = clock
+        self.busy = False
+        self.flushes = 0
+        self._last_drain = 0.0
+
+    def estimate_pass_times(self, n_tokens: int) -> tuple[float, float]:
+        k = min(self.timings, key = lambda c: abs(c - n_tokens))
+        s0, dr = self.timings[k]
+        scale = n_tokens / k
+        return s0 * scale, dr * scale
+
+    def note_chunk(self, n_tokens: int):
+        s0, dr = self.estimate_pass_times(n_tokens)
+        self.busy = True
+        self._last_drain = dr
+        return s0
+
+    def flush(self):
+        if self.busy:
+            self.clock.now += self._last_drain
+            self.busy = False
+            self.flushes += 1
+
+
+class TimedStubJob(StubJob):
+    def __init__(self, name, log, clock, pipeline: FakePipeline, prompt = 0):
+        super().__init__(name, log, clock, prompt = prompt)
+        self.pipeline = pipeline
+
+    def prefill(self, results, chunk_size = None):
+        seq = self.sequences[0]
+        end = len(seq.sequence_ids) - 1
+        if seq.kv_position == end:
+            return
+        step = min(end - seq.kv_position, chunk_size or 4096)
+        seq.kv_position += step
+        self.chunks.append(chunk_size)
+        self.log.append((self.name, step))
+        self.clock.now += self.pipeline.note_chunk(step)
+
+
+def test_prefill_slice_accounts_for_pipeline_drain_and_prevents_overshoot(clock):
+    log = []
+    pipe = FakePipeline({4096: (1.25, 2.60), 2048: (0.85, 1.65)}, clock)
+    a = StubJob("a", log, clock)
+    b = TimedStubJob("b", log, clock, pipe, prompt = 100 * 4096)
+    g = make_generator([a, b], log, clock, prefill_slice = 8.0, decode_slice = 1.0)
+    g.max_chunk_size = 4096
+    g.shared_chunk_size = 2048
+    g.pipeline = pipe
+    g.reap_pipeline_failures = Mock()
+    # 2 * 1.25 + 2.60 = 5.10 <= 8.0 -> keeps full 4096 chunks.
+    # 4 chunks take 4 * 1.25 = 5.00 s; chunk 5 would finish drain at 6.25 + 2.60 = 8.85 > 8.0,
+    # so the slice stops after 4 chunks and flushes at t = 7.60 s (<= 8.0 s budget).
+    run(g, 5)
+    assert log == [("b", 4096)] * 4 + ["G"]
+    assert b.chunks == [None] * 4
+    assert pipe.flushes == 1
+    assert abs(clock.now - (4 * 1.25 + 2.60 + 0.5)) < 1e-6
+
+
+def test_prefill_slice_steps_down_to_shared_chunk_when_tight(clock):
+    log = []
+    pipe = FakePipeline({4096: (1.25, 2.60), 2048: (0.85, 1.65)}, clock)
+    a = StubJob("a", log, clock)
+    b = TimedStubJob("b", log, clock, pipe, prompt = 100 * 4096)
+    g = make_generator([a, b], log, clock, prefill_slice = 4.5, decode_slice = 1.0)
+    g.max_chunk_size = 4096
+    g.shared_chunk_size = 2048
+    g.pipeline = pipe
+    g.reap_pipeline_failures = Mock()
+    # 2 * 1.25 + 2.60 = 5.10 > 4.5 -> steps down to shared_chunk_size (2048).
+    # 3 chunks of 2048 take 2.55 s + 1.65 s drain = 4.20 s <= 4.5 s.
+    run(g, 4)
+    assert log == [("b", 2048)] * 3 + ["G"]
+    assert b.chunks == [2048] * 3
+    assert abs(clock.now - (3 * 0.85 + 1.65 + 0.5)) < 1e-6
+
+    # Without a generating job, cold prefill reverts to full max_chunk_size (None).
+    g.active_jobs.remove(a)
+    b.chunks.clear()
+    run(g, 2)
+    assert b.chunks == [None, None]
+
+
+def test_prefill_slice_always_makes_forward_progress_when_tiny(clock):
+    log = []
+    pipe = FakePipeline({4096: (1.25, 2.60), 2048: (0.85, 1.65)}, clock)
+    a = StubJob("a", log, clock)
+    b = TimedStubJob("b", log, clock, pipe, prompt = 100 * 4096)
+    g = make_generator([a, b], log, clock, prefill_slice = 0.5, decode_slice = 0.5)
+    g.max_chunk_size = 4096
+    g.shared_chunk_size = 2048
+    g.pipeline = pipe
+    g.reap_pipeline_failures = Mock()
+    # Even though 1 chunk exceeds prefill_slice=0.5, at least 1 chunk runs per slice.
+    run(g, 2)
+    assert log == [("b", 2048), "G"]
+
+
+def test_prefill_pipeline_estimate_pass_times():
+    import threading
+    from exllamav3.model.prefill_pipeline import PrefillPipeline
+    p = PrefillPipeline.__new__(PrefillPipeline)
+    p.cond = threading.Condition()
+    p._s0_hist = {}
+    p._tail_hist = {}
+    p._flush_hist = {}
+    p._active_pass_buckets = []
+    assert p.estimate_pass_times(4096) == (0.0, 0.0)
+    # Only s0 measured so far -> conservative drain floor == s0
+    p._record_timing(p._s0_hist, 4096, 1.2)
+    assert p.estimate_pass_times(4096) == (1.2, 1.2)
+    # Tail measured -> 0.68 * tail estimate before first flush
+    p._record_timing(p._tail_hist, 4096, 4.0)
+    s0, dr = p.estimate_pass_times(4096)
+    assert s0 == 1.2 and abs(dr - 2.72) < 1e-6
+    # Flush measured -> takes precedence over tail heuristic, scales to 2048
+    p._record_timing(p._flush_hist, 4096, 2.6)
+    assert p.estimate_pass_times(4096) == (1.2, 2.6)
+    s0_2k, dr_2k = p.estimate_pass_times(2048)
+    assert abs(s0_2k - 0.6) < 1e-6 and abs(dr_2k - 1.3) < 1e-6
+    # Cold-compile outlier on a smaller bucket is clamped across the ENTIRE table (both exact
+    # and missing intermediate buckets), and lower median recovers immediately on sample 2.
+    p._record_timing(p._s0_hist, 2048, 8.1)
+    for tok in (2048, 2304, 3072, 3328, 4096):
+        assert abs(p.estimate_pass_times(tok)[0] - 1.2) < 1e-6
+    p._record_timing(p._s0_hist, 2048, 0.85)
+    assert abs(p.estimate_pass_times(2048)[0] - 0.85) < 1e-6
+    # Piecewise linear interpolation between adjacent steady-state buckets (2048: 0.85, 4096: 1.20)
+    assert abs(p.estimate_pass_times(3072)[0] - 1.025) < 1e-6
+    assert abs(p.estimate_pass_times(2560)[0] - 0.9375) < 1e-6
+    # Full monotonicity check across the entire token range
+    s0_curve = [p.estimate_pass_times(tok)[0] for tok in range(256, 8193, 256)]
+    dr_curve = [p.estimate_pass_times(tok)[1] for tok in range(256, 8193, 256)]
+    assert all(a <= b + 1e-9 for a, b in zip(s0_curve, s0_curve[1:]))
+    assert all(a <= b + 1e-9 for a, b in zip(dr_curve, dr_curve[1:]))
+
+
+def test_prefill_pipeline_partial_tail_flush_and_tail_preference():
+    import queue
+    import threading
+    import time
+    from exllamav3.model.prefill_pipeline import PrefillPipeline, _Item, _worker
+
+    p = PrefillPipeline.__new__(PrefillPipeline)
+    p.cond = threading.Condition()
+    p._s0_hist = {}
+    p._tail_hist = {}
+    p._flush_hist = {}
+    p._active_pass_buckets = []
+
+    # Reproducing the pf_chunk_2048 replay: a small 768-tok flush alongside full-chunk tail
+    # observations must NOT extrapolate 1.405 * 4096 / 768 = 7.49 s for 4096 tokens.
+    p._record_timing(p._s0_hist, 4096, 1.25)
+    p._record_timing(p._tail_hist, 4096, 3.887)
+    p._record_timing(p._flush_hist, 768, 1.405)
+    s0_4k, dr_4k = p.estimate_pass_times(4096)
+    assert abs(s0_4k - 1.25) < 1e-6
+    assert abs(dr_4k - 0.68 * 3.887) < 1e-6
+    # Intermediate 2048 interpolates smoothly and monotonically between 768 (1.405) and 4096 (2.643)
+    _, dr_2k = p.estimate_pass_times(2048)
+    assert 1.405 < dr_2k < dr_4k
+
+    # Live pipeline flush with [2048, 768] in flight must attribute the drain to max=2048, not 768.
+    p._flush_hist.clear()
+    p.route = ["d0", "d1"]
+    p.local = threading.local()
+    p.on_idle = None
+    p.in_flight = 0
+    p.passes = 0
+    p.issued = False
+    p.failures = []
+    p.failed_owners = set()
+    p.queues = {d: queue.SimpleQueue() for d in p.route}
+    threads = [
+        threading.Thread(target = _worker, args = (q, p.local), daemon = True)
+        for q in p.queues.values()
+    ]
+    for t in threads:
+        t.start()
+    try:
+        gate = threading.Event()
+        entered_s1 = threading.Event()
+
+        def s1_hold():
+            entered_s1.set()
+            gate.wait(timeout = 2.0)
+            time.sleep(0.02)
+
+        it_full = _Item([lambda: None, s1_hold], owner = "j1", is_pass = True)
+        it_full.n_tokens = 2048
+        it_tail = _Item([lambda: None, lambda: None], owner = "j1", is_pass = True)
+        it_tail.n_tokens = 768
+        p._issue(it_full)
+        assert entered_s1.wait(timeout = 2.0)
+        p._issue(it_tail)
+
+        # Release stage 1 shortly after flush() captures the active pass buckets
+        threading.Timer(0.02, gate.set).start()
+        p.flush()
+        assert 2048 in p._flush_hist and 768 not in p._flush_hist
+        assert p._active_pass_buckets == []
+
+        # A stash-only flush (is_pass=False) must not record into _flush_hist
+        before_counts = {k: len(v) for k, v in p._flush_hist.items()}
+        it_stash = _Item([lambda: None, lambda: None], owner = "j1", is_pass = False)
+        p._issue(it_stash)
+        p.flush()
+        assert {k: len(v) for k, v in p._flush_hist.items()} == before_counts
+    finally:
+        for q in p.queues.values():
+            q.put(None)
+        for t in threads:
+            t.join(timeout = 2.0)

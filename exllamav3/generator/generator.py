@@ -43,6 +43,8 @@ class Generator:
     # Prompt ingestion first (prefill_priority), off unless the constructor turns it on
     prefill_priority = False
     decode_turn_pending = False
+    prefill_slice_chunks = 0
+    _prefill_priority_chunk = None
 
     def __init__(
         self,
@@ -359,6 +361,8 @@ class Generator:
         self.prefill_slice = prefill_slice
         self.decode_slice = decode_slice
         self.prefill_slice_start = None
+        self.prefill_slice_chunks = 0
+        self._prefill_priority_chunk = None
         self.decode_turn_end = None
         self.decode_turn_pending = False
 
@@ -521,6 +525,25 @@ class Generator:
                 embedding = model.modules[0] if self.mtp_draft else None,
             )
             self.sparse_head.benchmark()
+
+        # Pre-warm batched (bsz >= 2) DSV4 / DSpark exl3_mgemm autotune buckets and MULTIROW
+        # Triton sparse-attention kernels so the first concurrent requests avoid 1-2 s stalls
+        if self.max_batch_size > 1 and not getattr(self.model, "loaded_tp", False) \
+                and os.environ.get("EXL3_WARMUP_BATCHED", "1") != "0":
+            try:
+                from ..modules.dsv4 import warmup_batched_attention
+                warmup_batched_attention(
+                    self.model,
+                    self.draft_model,
+                    cache = self.cache,
+                    max_batch_size = self.max_batch_size,
+                    num_draft_tokens = self.num_draft_tokens,
+                    hybrid_draft_tokens = self.hybrid_draft_tokens,
+                    dynamic_draft = self.dynamic_draft or bool(self.ngram_match_min),
+                    draft_max_rows = self.draft_max_rows,
+                )
+            except Exception as e:
+                logger.warning("Batched attention warmup failed and was skipped: %r", e)
 
 
     def num_remaining_jobs(self):
@@ -838,6 +861,7 @@ class Generator:
         pause_generation = False
         if self.prefill_priority:
             deferred, pause_generation = self.prefill_priority_plan(prefilling)
+            chunk_size = self._prefill_priority_chunk
         elif prefilling and len(prefilling) < len(self.active_jobs) and \
                 (self.shared_chunk_size < self.max_chunk_size or self.prefill_cooldown > 0):
             if self.shared_chunk_size < self.max_chunk_size:
@@ -2351,20 +2375,35 @@ class Generator:
         return max(left, 0)
 
 
+    def _pipeline_pass_times(self, n_tokens: int) -> tuple[float, float]:
+        pipe = self.pipeline
+        if pipe is None or not hasattr(pipe, "estimate_pass_times"):
+            return 0.0, 0.0
+        res = pipe.estimate_pass_times(n_tokens)
+        if isinstance(res, tuple) and len(res) == 2:
+            return float(res[0]), float(res[1])
+        return 0.0, 0.0
+
+
     def prefill_priority_plan(self, prefilling: list) -> tuple[list, bool]:
         """
         Schedule one iteration with prompt ingestion first (prefill_priority). Returns the jobs whose prefill
         pass is deferred, and whether the generating jobs pause this iteration.
 
-        One job with prompt left runs a full chunk per iteration, the one with the fewest uncached tokens left
+        One job with prompt left runs a chunk per iteration, the one with the fewest uncached tokens left
         (ties in queue order). Generating jobs pause while any prompt is left, except for one step whenever a
         job has finished its prompt but not produced its first token yet. With prefill_slice, once they
         have been paused that long they get a turn: no prompt is ingested until decode_slice seconds after
-        their first step, which waits for the chunks in flight. The clock starts again with the next pause.
+        their first step, which waits for the chunks in flight. When a PrefillPipeline is active, its
+        observed stage-0 and flush-drain times are accounted for so the actual pause stays near prefill_slice
+        rather than overshooting by an extra chunk plus drain, and chunk size steps down to shared_chunk_size
+        when two full chunks plus drain would exceed prefill_slice. The clock starts again with the next pause.
         """
+        self._prefill_priority_chunk = None
         generating = len(prefilling) < len(self.active_jobs)
         if not prefilling or not generating:
             self.prefill_slice_start = None
+            self.prefill_slice_chunks = 0
             self.decode_turn_end = None
             self.decode_turn_pending = False
             if not prefilling:
@@ -2388,10 +2427,35 @@ class Generator:
 
         if self.prefill_slice_start is None:
             self.prefill_slice_start = now
-        if self.prefill_slice > 0 and now - self.prefill_slice_start >= self.prefill_slice:
-            self.prefill_slice_start = None
-            self.decode_turn_pending = True
-            return prefilling, False
+            self.prefill_slice_chunks = 0
+
+        # When prefill_slice is tight enough that two full chunks + pipeline drain wouldn't fit,
+        # step down to shared_chunk_size during contention so multiple chunks pipeline and drain faster.
+        slice_chunk = None
+        if self.prefill_slice > 0 and self.shared_chunk_size < self.max_chunk_size:
+            full_s0, full_drain = self._pipeline_pass_times(self.max_chunk_size)
+            if full_s0 > 0.0 and (2.0 * full_s0 + full_drain) > self.prefill_slice + 1e-6:
+                slice_chunk = self.shared_chunk_size
+
+        if self.prefill_slice > 0:
+            elapsed = now - self.prefill_slice_start
+            stop = elapsed >= self.prefill_slice
+            if not stop and self.prefill_slice_chunks > 0:
+                left = self.prefill_left(selected)
+                if left > 0:
+                    active_chunk = slice_chunk or self.max_chunk_size
+                    est_s0, est_drain = self._pipeline_pass_times(min(left, active_chunk))
+                    if est_s0 > 0.0 and (elapsed + est_s0 + est_drain) > self.prefill_slice + 1e-6:
+                        stop = True
+            if stop:
+                self.prefill_slice_start = None
+                self.prefill_slice_chunks = 0
+                self.decode_turn_pending = True
+                return prefilling, False
+
+        self._prefill_priority_chunk = slice_chunk
+        if self.prefill_left(selected) > 0:
+            self.prefill_slice_chunks += 1
         return deferred, True
 
 

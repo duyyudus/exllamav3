@@ -334,3 +334,267 @@ def test_dsv41_batched_quant_pool_two_gpus(tmp_path):
         assert max_diff < 1e-2, f"quant pool max_diff={max_diff}"
     finally:
         model.unload()
+
+
+def test_warmup_reachable_shapes_and_strides():
+    """Verify reachable batched GEMM buckets, step widths, DSpark rows, and indexer strides."""
+    from types import SimpleNamespace
+    from exllamav3.modules.dsv4 import (
+        _draft_model_variable_width,
+        _reachable_batched_shapes,
+        _reachable_dspark_rows,
+        _reachable_indexer_strides,
+    )
+
+    # Larger non-speculative batches (B=9, 16, 20) reach 16- and 32-row exl3_mgemm buckets
+    assert _reachable_batched_shapes(9) == ([2, 4, 8, 16], [1])
+    assert _reachable_batched_shapes(16) == ([2, 4, 8, 16], [1])
+    assert _reachable_batched_shapes(20) == ([2, 4, 8, 16, 32], [1])
+
+    # Hybrid-only drafting (num_draft_tokens=0, hybrid_draft_tokens=7)
+    assert _reachable_batched_shapes(4, hybrid_draft_tokens = 7) == ([2, 4, 16, 32], [1, 8])
+    assert _reachable_batched_shapes(4, hybrid_draft_tokens = 7, draft_max_rows = 8) == ([2, 4, 8], [1, 2, 4])
+
+    # Dynamic drafting and confidence-capped drafters (e.g. DSpark with draft_conf_threshold=0.5)
+    # include intermediate verification widths (S=3 at B=2) even when dynamic_draft=False
+    assert _draft_model_variable_width(SimpleNamespace(draft_conf_threshold = 0.5)) is True
+    assert _draft_model_variable_width(SimpleNamespace(draft_conf_threshold = 0.0)) is False
+    assert _draft_model_variable_width(SimpleNamespace(caps = {"variable_draft_length": True})) is True
+    assert _draft_model_variable_width(None) is False
+    assert _reachable_batched_shapes(
+        4, num_draft_tokens = 5, hybrid_draft_tokens = 7, dynamic_draft = True, draft_max_rows = 8,
+    ) == ([2, 4, 8], [1, 2, 3, 4])
+
+    # Individual kernel caps preserved: S > 16 excluded from seq_list, R > 32 excluded from mgemm buckets
+    assert _reachable_batched_shapes(4, num_draft_tokens = 20) == ([2, 4], [1])
+    assert _reachable_batched_shapes(40) == ([2, 4, 8, 16, 32], [1])
+
+    # DSpark rows respect block_size, draft_max_rows, and R <= 32 across larger batches
+    assert _reachable_dspark_rows(4, 5, num_draft_tokens = 4, draft_max_rows = 8) == [10, 20]
+    assert _reachable_dspark_rows(16, 2) == [4, 6, 10, 18]
+
+    # Indexer strides cover all reachable power-of-2 pool sizes up to full cache capacity
+    # (no artificial 131K ceiling) and respect candidate_mode='use' cap
+    cache_512k = SimpleNamespace(max_num_tokens = 524288)
+    m_cr2 = SimpleNamespace(
+        compress_rate = 2, kv_source = 2, indexer = None, index_topk = 512,
+        candidate_mode = None, candidate_topk_blocks = 512, candidate_block_size = 8,
+    )
+    m_src = SimpleNamespace(
+        compress_rate = 1, kv_source = 20, indexer = None, index_topk = 512,
+        candidate_mode = "source", candidate_topk_blocks = 512, candidate_block_size = 8,
+    )
+    m_use = SimpleNamespace(
+        compress_rate = 1, kv_source = 20, indexer = None, index_topk = 512,
+        candidate_mode = "use", candidate_topk_blocks = 512, candidate_block_size = 8,
+    )
+    assert _reachable_indexer_strides(m_cr2, cache_512k) == [
+        1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144
+    ]
+    assert _reachable_indexer_strides(m_src, cache_512k) == [
+        1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288
+    ]
+    assert _reachable_indexer_strides(m_use, cache_512k) == [1024, 2048, 4096]
+
+
+def test_warmup_batched_attention_two_gpus(dsv41_full_two_gpu):
+    """Startup batched warmup covers confidence-capped intermediate widths, multiple indexer
+    strides, leaves no g_tensor_cache entries, and is a no-op for bsz=1."""
+    from types import SimpleNamespace
+    from exllamav3.modules.dsv4 import warmup_batched_attention
+    from exllamav3.util.tensor import g_tensor_cache
+
+    model, cache = dsv41_full_two_gpu
+    empty_stats = {
+        "mgemm": 0, "triton": 0, "devices": [],
+        "row_buckets": [], "seq_list": [], "fewq_strides": [],
+    }
+    assert warmup_batched_attention(model, cache = cache, max_batch_size = 1) == empty_stats
+    assert warmup_batched_attention(SimpleNamespace(modules = []), max_batch_size = 4) == empty_stats
+
+    keys_before = set(g_tensor_cache.cache.keys())
+    # Actual 1214 setup: dynamic_draft=False, but DSpark native confidence head (threshold=0.5)
+    # can truncate bsz=2 drafts to 2 tokens -> must still warm intermediate width S=3 ([1, 2, 3, 4]).
+    dspark_stub = SimpleNamespace(
+        draft_conf_threshold = 0.5,
+        caps = {"dflash_draft": True},
+        config = SimpleNamespace(dspark_block_size = 5),
+        modules = [],
+    )
+    stats = warmup_batched_attention(
+        model,
+        dspark_stub,
+        cache = cache,
+        max_batch_size = 4,
+        num_draft_tokens = 5,
+        hybrid_draft_tokens = 7,
+        dynamic_draft = False,
+        draft_max_rows = 8,
+    )
+    assert stats["devices"] == [0, 1]
+    assert stats["triton"] > 0
+    assert stats["row_buckets"] == [2, 4, 8]
+    assert stats["seq_list"] == [1, 2, 3, 4]
+    # Covers multiple power-of-2 indexer strides up to cache capacity
+    assert len(stats["fewq_strides"]) > 1 and 128 in stats["fewq_strides"] and 4096 in stats["fewq_strides"]
+    # Warmup must NOT pin any new entries in g_tensor_cache
+    assert set(g_tensor_cache.cache.keys()) == keys_before
+
+    # Warmup must not perturb subsequent batched vs serial parity
+    ref = _run_batch_scenario(model, cache, [7, 21, 35, 50], decode_steps = 2, step_len = 2, batch_eager = False)
+    bat = _run_batch_scenario(model, cache, [7, 21, 35, 50], decode_steps = 2, step_len = 2, batch_eager = True)
+    assert (bat - ref).abs().max().item() < 1e-2
+
+
+def test_warmup_batched_attention_exl3_quantized_two_gpus(tmp_path):
+    """Real EXL3-quantized multi-GPU warmup exercises ext.exl3_mgemm across x_fan, q_fan,
+    qb_multi, and wo_a_multi (including B=9/16 and hybrid-only drafting) with zero g_tensor_cache
+    retention."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two GPUs")
+    from exllamav3.modules.dsv4 import warmup_batched_attention
+    from exllamav3.util.tensor import g_tensor_cache
+    from testlib.exl3 import checkpoint_tensors, generator as exl3_gen
+
+    torch.manual_seed(101)
+    gen = exl3_gen(101)
+    c = dict(
+        DSV4_TINY,
+        hidden_size = 256,
+        num_attention_heads = 8,
+        head_dim = 128,
+        qk_rope_head_dim = 32,
+        q_lora_rank = 128,
+        o_groups = 4,
+        o_lora_rank = 128,
+        index_n_heads = 4,
+        index_head_dim = 128,
+        index_topk = 8,
+        sliding_window = 16,
+        num_hidden_layers = 4,
+        compress_ratios = [0, 2, 1, 1],
+        kv_source_layer_ids = [1, 2],
+        index_source_layer_ids = [1, 2, 3],
+        candidate_source_layer_id = 2,
+        candidate_topk_blocks = 4,
+        candidate_block_size = 4,
+        num_hash_layers = 0,
+        engram_layer_ids = [],
+    )
+    H, hd, nh, di, hc = c["hidden_size"], c["head_dim"], c["num_attention_heads"], c["index_head_dim"], c["hc_mult"]
+    t = {}
+
+    def w(name, *shape, scale = 0.02, dtype = torch.bfloat16):
+        t[name] = (torch.randn(*shape, dtype = torch.float) * scale).to(dtype)
+
+    def normw(name, dim):
+        t[name] = (1.0 + 0.1 * torch.randn(dim)).to(torch.bfloat16)
+
+    def q_lin(key, k_in, n_out, K = 4):
+        d = checkpoint_tensors(key, k_in, n_out, K = K, gen = gen, codebook = "mul1")
+        d[f"{key}.svh"] = (d[f"{key}.svh"].float() * 0.02).half()
+        t.update(d)
+
+    w("embed.weight", c["vocab_size"], H)
+    w("head.weight", c["vocab_size"], H)
+    normw("norm.weight", H)
+    w("hc_head_fn", hc, hc * H, scale = 0.02, dtype = torch.float)
+    t["hc_head_base"] = (0.1 * torch.randn(hc)).float()
+    t["hc_head_scale"] = (1.0 + 0.1 * torch.randn(1)).float()
+
+    for i in range(c["num_hidden_layers"]):
+        L = f"layers.{i}"
+        q_lin(f"{L}.attn.wq_a", H, c["q_lora_rank"])
+        normw(f"{L}.attn.q_norm.weight", c["q_lora_rank"])
+        q_lin(f"{L}.attn.wq_b", c["q_lora_rank"], nh * hd)
+        q_lin(f"{L}.attn.wkv", H, hd)
+        normw(f"{L}.attn.kv_norm.weight", hd)
+        gw = nh * hd // c["o_groups"]
+        for g in range(c["o_groups"]):
+            q_lin(f"{L}.attn.wo_a.slice.{g}", gw, c["o_lora_rank"])
+        q_lin(f"{L}.attn.wo_b", c["o_groups"] * c["o_lora_rank"], H)
+        t[f"{L}.attn.attn_sink"] = (0.5 * torch.randn(nh)).float()
+        if i in c["kv_source_layer_ids"]:
+            q_lin(f"{L}.attn.compressor.wkv", H, hd)
+            if c["compress_ratios"][i] > 1:
+                q_lin(f"{L}.attn.compressor.wgate", H, hd)
+            normw(f"{L}.attn.compressor.norm.weight", hd)
+            w(f"{L}.attn.indexer.wk.weight", di, hd)
+            normw(f"{L}.attn.indexer.k_norm.weight", di)
+        if i in c["index_source_layer_ids"]:
+            q_lin(f"{L}.attn.indexer.wq_b", c["q_lora_rank"], c["index_n_heads"] * di)
+            w(f"{L}.attn.indexer.weights_proj.weight", c["index_n_heads"], H)
+        normw(f"{L}.attn_norm.weight", H)
+        normw(f"{L}.ffn_norm.weight", H)
+        for tag in ("attn", "ffn"):
+            w(f"{L}.hc_{tag}_fn", (2 + hc) * hc, hc * H, scale = 0.02, dtype = torch.float)
+            t[f"{L}.hc_{tag}_base"] = (0.1 * torch.randn((2 + hc) * hc)).float()
+            t[f"{L}.hc_{tag}_scale"] = (1.0 + 0.1 * torch.randn(3)).float()
+        w(f"{L}.ffn.gate.weight", c["n_routed_experts"], H, scale = 0.05)
+        t[f"{L}.ffn.gate.bias"] = torch.linspace(-1.0, 1.0, c["n_routed_experts"], dtype = torch.float)
+        for e in range(c["n_routed_experts"]):
+            w(f"{L}.ffn.experts.{e}.w1.weight", c["moe_intermediate_size"], H, scale = 0.05)
+            w(f"{L}.ffn.experts.{e}.w3.weight", c["moe_intermediate_size"], H, scale = 0.05)
+            w(f"{L}.ffn.experts.{e}.w2.weight", H, c["moe_intermediate_size"], scale = 0.05)
+        w(f"{L}.ffn.shared_experts.w1.weight", c["moe_intermediate_size"], H, scale = 0.05)
+        w(f"{L}.ffn.shared_experts.w3.weight", c["moe_intermediate_size"], H, scale = 0.05)
+        w(f"{L}.ffn.shared_experts.w2.weight", H, c["moe_intermediate_size"], scale = 0.05)
+
+    tc = dsv4_config_json(c)
+    tc.pop("architectures", None)
+    cfg = {
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "text_config": tc,
+        "quantization_config": {"quant_method": "exl3", "version": "0.0.1", "bits": 4},
+    }
+    with open(os.path.join(tmp_path, "config.json"), "w") as f:
+        json.dump(cfg, f)
+    save_file(t, os.path.join(tmp_path, "model.safetensors"))
+
+    config = Config.from_directory(str(tmp_path))
+    model = Model.from_config(config)
+    cache = Cache(model, max_num_tokens = 4096, max_batch_size = 9)
+    # Place L0, L1, L2 on cuda:0 and L3 + tail on cuda:1 (cross-GPU replica & candidate_mode='use')
+    dev0, dev1 = torch.device("cuda:0"), torch.device("cuda:1")
+    for i, m in enumerate(model.modules):
+        if m.caps.get("prefer_cpu"):
+            d = torch.device("cpu")
+        elif m.key == "layers.3" or i >= len(model.modules) - 3:
+            d = dev1
+        else:
+            d = dev0
+        m.load(d)
+    model.output_device = model.modules[-1].device
+    model.active_devices = [dev0.index, dev1.index]
+    try:
+        keys_before = set(g_tensor_cache.cache.keys())
+        # 1) B=9 non-speculative -> hits 16-row exl3_mgemm bucket across x_fan, q_fan, qb_multi, wo_a_multi
+        stats_b9 = warmup_batched_attention(model, cache = cache, max_batch_size = 9)
+        assert stats_b9["devices"] == [0, 1]
+        assert stats_b9["mgemm"] > 0
+        assert stats_b9["row_buckets"] == [2, 4, 8, 16]
+        assert set(g_tensor_cache.cache.keys()) == keys_before
+
+        # 2) Hybrid-only drafting (num_draft_tokens=0, hybrid_draft_tokens=7) -> 0 bytes extra VRAM on repeat
+        alloc_before = [torch.cuda.memory_allocated(d) for d in (0, 1)]
+        stats_hyb = warmup_batched_attention(
+            model, cache = cache, max_batch_size = 4, hybrid_draft_tokens = 7, draft_max_rows = 8,
+        )
+        alloc_after = [torch.cuda.memory_allocated(d) for d in (0, 1)]
+        assert stats_hyb["mgemm"] > 0
+        assert stats_hyb["seq_list"] == [1, 2, 4]
+        assert set(g_tensor_cache.cache.keys()) == keys_before
+        assert alloc_after == alloc_before
+
+        # Parity preserved on EXL3-quantized checkpoint after warmup, and repeat warmup is bit-exact
+        ref = _run_batch_scenario(model, cache, [7, 21, 35, 50], decode_steps = 2, step_len = 2, batch_eager = False)
+        bat = _run_batch_scenario(model, cache, [7, 21, 35, 50], decode_steps = 2, step_len = 2, batch_eager = True)
+        assert torch.isfinite(bat).all()
+        assert (bat - ref).abs().mean().item() < 1e-2
+        assert (bat - ref).abs().max().item() < 0.1
+        warmup_batched_attention(model, cache = cache, max_batch_size = 9)
+        bat2 = _run_batch_scenario(model, cache, [7, 21, 35, 50], decode_steps = 2, step_len = 2, batch_eager = True)
+        assert torch.equal(bat, bat2)
+    finally:
+        model.unload()
