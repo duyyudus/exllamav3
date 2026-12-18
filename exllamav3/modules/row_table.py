@@ -259,7 +259,9 @@ class RowTable:
             done = [e for e in self._pending if e["future"].done()]
             self._retire(done[0] if done else self._pending[0])
             free = [p for p in self._pins if not p.held]
-        pin = free[0]
+        # Prefer a free set whose previous upload event has already completed so _stage avoids
+        # stalling on an in-flight H2D copy when another free set is ready.
+        pin = next((p for p in free if p.event is None or p.event.query()), free[0])
         pin.grow(n, self.row_words, self.row_dtype)
         pin.held = True
         return pin

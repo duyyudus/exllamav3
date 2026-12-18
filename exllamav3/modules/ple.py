@@ -129,6 +129,10 @@ class PLELayerState:
 
 # Prefill row slab for the fused stream pass (see forward_streams); 0 runs the chunk whole
 _ple_sub_range = int(os.environ.get("EXL3_PLE_SUB_CHUNK", "1024"))
+# Decode-time background prefetch for large disk-streamed n-gram tables (e.g. DeepSeek-V4.1 Engram):
+# hides random NVMe preads behind preceding layers (L0 for L1, L0-L13 for L14) at any batch size.
+_ple_decode_prefetch = os.environ.get("EXL3_PLE_DECODE_PREFETCH", "1") != "0"
+_ple_decode_prefetch_min_bytes = int(os.environ.get("EXL3_PLE_DECODE_PREFETCH_MIN_BYTES", str(256 << 20)))
 
 
 class PLELayer(Module):
@@ -580,11 +584,25 @@ class PLELayer(Module):
         Called by the model before its first layers are issued: stage the n-gram rows for the
         coming forward over input_ids on a worker thread (NGramEmbedding.prefetch), with the
         carried id context read from the recurrent state slots the forward will use. The gather
-        then overlaps block 0. A history that doesn't match what forward() then builds is simply
-        not used, so this can only affect timing, never results.
+        then overlaps earlier blocks. A history that doesn't match what forward() then builds is
+        simply not used, so this can only affect timing, never results.
         """
         history, _, _ = self._state_history(self._prepare_ids(input_ids), params)
-        self.ple_embedding.prefetch(history)
+        table = self.ple_embedding.table
+        min_tokens = None
+        if (
+            _ple_decode_prefetch
+            and table is not None
+            and table.on_disk
+            and table.num_rows * table.row_words * table.row_dtype.itemsize >= _ple_decode_prefetch_min_bytes
+        ):
+            # Gate decode-time disk prefetch on concurrent batches (bsz >= 2) or medium prefills
+            # (n >= 64) so bsz == 1 decode never wakes GatherPool threads on constrained host cores
+            # while bsz >= 2 decode (up to 192+ random preads/layer) overlaps L0-L13.
+            seq_len = history.shape[1] - self.ple_embedding.context_len
+            if history.shape[0] >= 2 or history.shape[0] * seq_len >= 64:
+                min_tokens = 1
+        self.ple_embedding.prefetch(history, min_tokens = min_tokens)
         return history
 
     @property

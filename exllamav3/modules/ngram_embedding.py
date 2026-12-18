@@ -348,15 +348,17 @@ class NGramEmbedding(Module):
         ext.ngram_dequant(packed, self.K, heads, self.head_bias, rows, False)
         return rows
 
-    def prefetch(self, history: torch.Tensor, *, speculative: bool = False):
+    def prefetch(self, history: torch.Tensor, *, speculative: bool = False, min_tokens: int | None = None):
         """
         Stage the rows for a coming forward over `history`, the exact (bsz, context + seq) id
-        history that forward() will receive, on a worker thread. Decode-sized inputs are ignored.
+        history that forward() will receive, on a worker thread. Decode-sized inputs are ignored
+        unless the caller overrides `min_tokens` (e.g. deep on-disk Engram layers).
         """
         if self.table is None or history.dim() != 2:
             return
         n = history.shape[0] * (history.shape[1] - self.context_len)
-        if n >= PREFETCH_MIN_TOKENS:
+        threshold = PREFETCH_MIN_TOKENS if min_tokens is None else min_tokens
+        if n >= threshold:
             self.table.prefetch(history, n * self.num_heads, self._resolve, speculative = speculative)
 
     @override

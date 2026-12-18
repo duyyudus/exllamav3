@@ -17,7 +17,13 @@ from ..util.device_copy import to_device
 from .quant.exl3 import LinearEXL3
 from ..cache.dsa import DSV4LayerState, CacheLayer_dsa, mark_written, pull_tensor, pull_rows
 from .multilinear import MultiLinear
-from .attention_fn.dsa_triton import dsa_attn, dsa_indexer_scores, dsa_debug_bounds
+from .attention_fn.dsa_triton import (
+    dsa_attn,
+    dsa_indexer_scores,
+    dsa_indexer_cand_scores,
+    dsa_indexer_fewq_max_r,
+    dsa_debug_bounds,
+)
 from .attention_fn.bc_dsa import bc_dsa_enable, build_bc_dsa, build_bc_dsa_batch
 
 # Multi-job decode via the batched path: one projection pass, one MULTIROW attention
@@ -1027,13 +1033,12 @@ class DSV4Attention(Module):
 
 
     def _build_x_fan(self):
-        """x-side projection fan for the eager cached path: q_a / wkv / comp wkv+wgate /
+        """x-side projection fan for the eager cached path: q_a / wkv / comp wkv(+wgate) /
         idx wkv+wgate as ONE per-matrix-N exl3_mgemm (uniform bits/format required, q_a
         widest). Mirrors the BC_DSV4Attention fan. A second fan pairs q_b with idx_wq_b
         (both consume q_res) for the top-k regime."""
         self.x_fan_ready = True
-        # The fan's fused rope applies the q head norm; without one (V4.1) the plain projections run
-        if not self.q_head_norm or os.environ.get("EXL3_DSV4_NO_XFAN", "0") != "0":
+        if os.environ.get("EXL3_DSV4_NO_XFAN", "0") != "0":
             return
         device = torch.device(self.device)
 
@@ -1059,13 +1064,17 @@ class DSV4Attention(Module):
 
         lins = [self.q_a, self.wkv]
         if self.compressor is not None:
-            self.compressor._build_fused() if not self.compressor.fused_ready else None
-            lins += [self.compressor.wkv, self.compressor.wgate]
+            if not self.compressor.fused_ready:
+                self.compressor._build_fused()
+            lins.append(self.compressor.wkv)
+            if self.compressor.wgate is not None:
+                lins.append(self.compressor.wgate)
         if self.indexer is not None:
-            self.indexer._build_fused() if not self.indexer.fused_ready else None
+            if not self.indexer.fused_ready:
+                self.indexer._build_fused()
             lins += [self.indexer.wkv, self.indexer.wgate]
         self.x_fan = mk_fan(lins)
-        self.q_fan = mk_fan([self.q_b, self.idx_wq_b]) if self.indexer is not None else None
+        self.q_fan = mk_fan([self.q_b, self.idx_wq_b]) if self.idx_wq_b is not None else None
         self._fan_scratch = {}
 
         from .multilinear import MultiLinear
@@ -1139,9 +1148,12 @@ class DSV4Attention(Module):
         if use_mg:
             mu = self.wo_a_multi
             A = o[:, 0]                                   # (G, seq, hpg * head_dim)
-            ah = g_tensor_cache.get(o.device, tuple(A.shape), torch.half, "dsv4_woa_had")
-            C = g_tensor_cache.get(o.device, (G, seq, mu.out_features), torch.half,
-                                   "dsv4_woa_c") if mgemm_out else \
+            ah = g_tensor_cache.get_scratch(
+                o.device, A.numel(), torch.half, "dsv4_woa_had", seq
+            ).view(A.shape)
+            C = g_tensor_cache.get_scratch(
+                o.device, G * seq * mu.out_features, torch.half, "dsv4_woa_c", seq
+            ).view(G, seq, mu.out_features) if mgemm_out else \
                 torch.empty((G, seq, mu.out_features), dtype = torch.half, device = o.device)
             ext.exl3_mgemm(
                 A, mu.ptrs_trellis, C, mu.ptrs_suh, ah, mu.ptrs_svh,
@@ -1313,6 +1325,24 @@ class DSV4Attention(Module):
         return r
 
 
+    def _local_pool_batch(self, kl, params, bt_b, device):
+        """Local attention (batched): replica of the pool this layer reads, on its device, with
+        all newly appended rows for the active batch copied in once per device."""
+        r = kl.on(device)
+        bsh = params.get("dsv4_shared_batch")
+        pub = bsh.get("rows", {}).get(self.kv_source) if bsh is not None else None
+        if pub is not None:
+            done = bsh.setdefault("rows_pulled", set())
+            if (self.kv_source, device) not in done:
+                wrows_src, written, j_ids, e_ids = pub
+                je = torch.tensor([j_ids, e_ids], dtype = torch.long, device = device)
+                j_t, e_t = je[0], je[1]
+                dst_rows = bt_b[j_t, e_t // r.epp].long() * r.epp + (e_t % r.epp)
+                pull_rows(kl, r, wrows_src, written, dst_rows)
+                done.add((self.kv_source, device))
+        return r
+
+
     def _indexer_keys(self, lat, params, e0):
         """V4.1 index keys for pooled latents lat (n, head_dim) at entries e0..: wk + k_norm on the
         unrotated latent, then both the keys and the latent rows (in place) take the compress rope
@@ -1320,6 +1350,16 @@ class DSV4Attention(Module):
         n = lat.shape[0]
         k = self.idx_k_norm.forward(self.idx_wk.forward(lat.unsqueeze(0), params), params, out_dtype = torch.half)
         pos = ((torch.arange(n, dtype = torch.int, device = lat.device) + e0) * self.compress_rate).unsqueeze(0)
+        for t in (k, lat):
+            _ext_rope(t.view(1, n, 1, -1)[..., -self.rope_head_dim:], self.inv_freq_compress, position_ids = pos)
+        return k[0]
+
+
+    def _indexer_keys_batch(self, lat, params, e_t):
+        """Batched V4.1 index keys for pooled latents lat (n, head_dim) at per-row entry ids e_t (n,)."""
+        n = lat.shape[0]
+        k = self.idx_k_norm.forward(self.idx_wk.forward(lat.unsqueeze(0), params), params, out_dtype = torch.half)
+        pos = (e_t.to(torch.int32) * self.compress_rate).unsqueeze(0).contiguous()
         for t in (k, lat):
             _ext_rope(t.view(1, n, 1, -1)[..., -self.rope_head_dim:], self.inv_freq_compress, position_ids = pos)
         return k[0]
@@ -1380,7 +1420,9 @@ class DSV4Attention(Module):
                     max(self.candidate_topk_blocks, int(kept.sum(dim = 1).max().item()) if cand.shape[0] else 0),
                 )
                 top = kept.to(torch.int8).topk(k_blk, dim = 1)
-                cand_idx = top.indices.to(torch.int32).masked_fill_(top.values == 0, -1)
+                ci_raw = torch.where(top.values == 0, 0x7FFFFFFF, top.indices.to(torch.int32))
+                ci_sorted = ci_raw.sort(dim = 1).values
+                cand_idx = torch.where(ci_sorted == 0x7FFFFFFF, -1, ci_sorted)
                 shared["cand_idx"] = cand_idx
                 shared["cand_cols"] = cand.shape[1]
         k = min(self.index_topk, ec)
@@ -1390,11 +1432,23 @@ class DSV4Attention(Module):
         def slab(r0, r1):
             sel, ninf = indices[r0:r1], -float("inf")
             if mode == "use":
-                # A row selects inside its candidate blocks: score only the blocks any row of the slab
-                # kept, then map the selection back to pool entry ids. Rebuild this slab's rows of the
-                # mask from the indices (invalid ones land in a spare column)
+                ci = cand_idx[r0:r1].contiguous()
+                if r1 - r0 <= dsa_indexer_fewq_max_r:
+                    # Sync-free decode/verify path: score each query's sorted candidate blocks
+                    # directly from the pool (no dense mask, no GPU->CPU nonzero() syncs).
+                    scores = dsa_indexer_cand_scores(
+                        q_idx[0, r0:r1], wts[0, r0:r1], idx_pool, ci, bs,
+                        pos0 + r0, self.compress_rate, ec,
+                        block_table = block_table, epp = epp,
+                    )
+                    ext.dsa_topk(scores, sel, min(k, scores.shape[1]), None, 0)
+                    c_pos = sel.clamp(min = 0)
+                    blk = torch.gather(ci, 1, (c_pos // bs).long())
+                    sel.copy_(torch.where(sel < 0, sel, blk * bs + (c_pos % bs).int()))
+                    return
+                # Prefill slab (> fewq_max_r rows): score the union of blocks kept by any row of
+                # the slab via the GEMM-shaped kernel so key tiles reuse across BLOCK_M queries.
                 nb = shared["cand_cols"]
-                ci = cand_idx[r0:r1]
                 drop = torch.ones((r1 - r0, nb + 1), dtype = torch.bool, device = x.device)
                 drop.scatter_(1, torch.where(ci < 0, nb, ci).long(), False)
                 drop = drop[:, :nb]
@@ -1418,8 +1472,11 @@ class DSV4Attention(Module):
                 blk = torch.cat((full.amax(dim = -1), tail_max), dim = 1)
                 last = ((pos0 + 1 + torch.arange(r0, r1, device = x.device)) // self.compress_rate - 1).clamp_(min = 0)
                 top = blk.scatter_(1, last.unsqueeze(1) // bs, float("inf")).topk(self.candidate_topk_blocks, dim = 1)
-                # unreachable blocks (score -inf) stay dropped
-                cand_idx[r0:r1].copy_(torch.where(top.values == ninf, -1, top.indices))
+                # unreachable blocks (score -inf) stay dropped; sort ascending so direct
+                # candidate scoring preserves ascending entry tie-break order in dsa_topk
+                ci_raw = torch.where(top.values == ninf, 0x7FFFFFFF, top.indices.to(torch.int32))
+                ci_sorted = ci_raw.sort(dim = 1).values
+                cand_idx[r0:r1].copy_(torch.where(ci_sorted == 0x7FFFFFFF, -1, ci_sorted))
             ext.dsa_topk(scores, sel, k, None, 0)
 
         # Row slabs bound the transient score matrix (selection is per row); the last slab absorbs
@@ -1494,11 +1551,8 @@ class DSV4Attention(Module):
             return self._forward_cached_one(
                 x, params, rsg[0], self._get_rsl(rsg[0], layer_instance), out_dtype,
                 kl = kl, bt_row = bt[:1] if bt is not None else None)
-        if not dsv4_batch_eager or not self.q_head_norm:
-            # Per-job loop: each job dispatches into its per-slot whole-step graph (or the
-            # eager core). Measured faster than the batched-eager path below at bsz 2-8 --
-            # graph replays beat batched GEMVs + per-job eager cores. The batched path is
-            # the capture substrate for the planned bszN whole-batch graphs
+        if not dsv4_batch_eager:
+            # Per-job fallback (EXL3_DSV4_BATCH_EAGER=0)
             outs = [
                 self._forward_cached_one(
                     x[i:i + 1], params, rsg[i],
@@ -1546,9 +1600,9 @@ class DSV4Attention(Module):
         for rs in rsg[1:B]:
             assert self._get_rsl(rs, layer_instance) is rsl, \
                 "batched DSA path requires all jobs in one cache"
-        m = self.compress_rate if self.compressor is not None else 1
+        m = self.compress_rate if self.kv_source is not None else 1
         w = self.sliding_window
-        kp = -(-self.index_topk // 32) * 32 if self.indexer is not None else 32
+        kp = -(-self.index_topk // 32) * 32 if self.indexer_mode is not None else 32
 
         # Host prepass (never captured): ring shifts BEFORE attention (the body then
         # addresses the post-shift ring via the effective ring_beg; appends are in-body,
@@ -1566,8 +1620,8 @@ class DSV4Attention(Module):
                 ring_j = rsl.ring[slot]
                 ring_j[:rsl.ring_rows - shift].copy_(ring_j[shift:].clone())
                 rs.wshift = shift
-            ec = (pos0 + S) // m if self.compressor is not None else 0
-            assert self.compressor is None or ec <= bt.shape[1] * kl.epp, \
+            ec = (pos0 + S) // m if self.kv_source is not None else 0
+            assert self.kv_source is None or ec <= bt.shape[1] * kl.epp, \
                 f"DSA pool overflow: entry {ec} beyond block table ({bt.shape[1]} pages)"
             pos_l.append(pos0)
             floor_l.append(pos0 - min(w - 1, offset, pos0))
@@ -1577,9 +1631,13 @@ class DSV4Attention(Module):
 
         # Whole-batch BC graph (house pattern): all per-job state device-driven through the
         # owner's (6, MAX_B) array and block-table static, the input pointer is the only
-        # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
-        # eager batched body below
-        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:
+        # patched parameter. V4.1 shared pools / idx_wk / candidate blocks run the eager
+        # batched body below (sliding layers L0-L1 and classic V4 layers still use graphs)
+        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32 \
+                and (self.kv_source is None or (self.kv_source == self.layer_idx and self.idx_wk is None)) \
+                and self.candidate_mode is None:
+            if not self.woa_multi_ready and self.device is not None:
+                self._build_woa_multi()
             if not hasattr(self, "_bc_dsa_batch"):
                 self._bc_dsa_batch = {}
             bcd = self._bc_dsa_batch.get(id(rsl))
@@ -1591,120 +1649,222 @@ class DSV4Attention(Module):
                 if y is not None:   # None: the graph kernels do not fit this device's shared memory
                     return y
 
-        # Eager batched body (capture reference / fallback): per-job state in a device
-        # array, same kernels as the graphs
-        gkey = (id(rsl), B, S)
-        st = self._bgraph_state.get(gkey)
-        if st is None:
+        # Eager batched body (V4.1 shared pools/indexers + fallback for any B): stage
+        # per-job state into an auto-growing 8-slot pinned ring -> single contiguous H2D
+        st = self._bgraph_state.get(device)
+        if st is None or st["cap"] < B:
+            cap = max(B, 8)
             st = dict(
-                # Pinned staging is a RING: the host may run several steps ahead of the
-                # GPU, so a single pin would be rewritten while a previous step's async
-                # H2D from it is still queued
-                pins = [torch.empty((6, B), dtype = torch.int32, pin_memory = True)
+                cap = cap,
+                pins = [torch.zeros((6, cap), dtype = torch.int32, pin_memory = True)
                         for _ in range(8)],
                 pin_i = 0,
-                arr = torch.empty((6, B), dtype = torch.int32, device = device),
-                bt_st = torch.zeros((B, kl.num_pages), dtype = torch.int32, device = device)
-                    if kl is not None else None,
+                arr = torch.zeros((6, cap), dtype = torch.int32, device = device),
             )
-            self._bgraph_state[gkey] = st
+            self._bgraph_state[device] = st
         pin = st["pins"][st["pin_i"]]
         st["pin_i"] = (st["pin_i"] + 1) % len(st["pins"])
-        pin.copy_(torch.tensor([pos_l, floor_l, beg_l, ec_l, slot_l, [kp] * B],
-                               dtype = torch.int32))
+        for i in range(B):
+            pin[0, i] = pos_l[i]
+            pin[1, i] = floor_l[i]
+            pin[2, i] = beg_l[i]
+            pin[3, i] = ec_l[i]
+            pin[4, i] = slot_l[i]
+            pin[5, i] = kp
         st["arr"].copy_(pin, non_blocking = True)
-        if kl is not None:
-            npr = min(bt.shape[1], kl.num_pages)
-            st["bt_st"][:, :npr].copy_(bt[:B, :npr])
-        return self._batch_body(x, st["arr"], B, S, R, rsl, kl, st["bt_st"], m, w, kp,
-                                params, out_dtype)
+        bt_b = bt[:B].contiguous() if bt is not None else None
+        return self._batch_body(
+            x, st["arr"][:, :B], B, S, R, rsl, kl, bt_b, m, w, kp,
+            pos_l, ec_l, params, out_dtype,
+        )
 
-    def _batch_body(self, x, arr, B, S, R, rsl, kl, bt_st, m, w, kp, params, out_dtype):
-        """Eager batched step, the capture reference for BC_DSV4BatchAttention: everything
-        is device-driven (per-job state from `arr`, slot/block-table indirection
-        in-kernel)."""
+    def _batch_body(self, x, arr, B, S, R, rsl, kl, bt_b, m, w, kp, pos_l, ec_l, params, out_dtype):
+        """Eager batched step for both classic V4 and DeepSeek-V4.1 (shared pools, local
+        replicas, latent-keyed indexers, two-level candidate blocks, any batch size B)."""
         from .attention_fn.dsa_triton import dsa_attn, _dsa_indexer_fewq_kernel
         import triton
         device = x.device
-        a_pos, a_floor, a_beg, a_ec, a_slots, a_klen = arr.unbind(0)
+        a_pos, a_floor, a_beg, a_ec, a_slots, a_klen = [arr[i] for i in range(6)]
+        max_ec = max(ec_l) if ec_l else 0
+        topk_regime = (self.indexer is not None) or (self.indexer_mode is not None and max_ec > self.index_topk)
+        need_q_idx = (self.indexer is not None) or (topk_regime and self.indexer_mode == "full")
 
         q_res, q, kv, comp_kv, comp_gate, idx_kv, idx_gate, q_idx = \
-            self._project_batch(x, params, None, a_pos = a_pos)
+            self._project_batch(x, params, None, a_pos = a_pos, need_q_idx = need_q_idx)
 
         indices = None
         if self.compressor is not None:
             comp, idx = self.compressor, self.indexer
-            if kl.quant:
-                # Packed pool: per-job staging rows, then quantize + scatter through each
-                # job's block-table row
-                stage = g_tensor_cache.get(device, (B, S // m + 1, self.head_dim), torch.half, "dsv4_b_stage")
+            j_ids = w_ids = e_ids = None
+            wrows = None
+            if kl.quant or self.idx_wk is not None:
+                n_st = S // m + 1
+                stage = g_tensor_cache.get_scratch(
+                    device, B * n_st * self.head_dim, torch.half, "dsv4_b_stage", R
+                ).view(B, n_st, self.head_dim)
                 ext.dsv4_compress(
                     comp_kv, comp_gate, rsl.comp_buf_kv, rsl.comp_buf_gate,
                     rsl.comp_ovl, comp.ape, comp.fused_norm_w, comp.norm.rms_norm_eps,
                     comp.fused_inv_freq, stage, None,
                     0, a_pos, m, a_slots, None, 0, True)
-                ext.dsv4_pool_quant_scatter(
-                    stage, kl.pool_c_view(), kl.pool_s.view(-1, kl.G), kl.pool_r.view(-1, kl.D_r),
-                    bt_st, 0, a_pos, m, S, kl.epp)
+                if self.idx_wk is not None:
+                    j_ids, w_ids, e_ids = [], [], []
+                    for i in range(B):
+                        e0 = pos_l[i] // m
+                        for wi, e in enumerate(range(e0, ec_l[i])):
+                            j_ids.append(i)
+                            w_ids.append(wi)
+                            e_ids.append(e)
+                    if e_ids:
+                        jwe = torch.tensor([j_ids, w_ids, e_ids], dtype = torch.long, device = device)
+                        j_t, w_t, e_t = jwe[0], jwe[1], jwe[2]
+                        wrows = bt_b[j_t, e_t // kl.epp].long() * kl.epp + (e_t % kl.epp)
+                        lat = stage[j_t, w_t]
+                        kl.pool_idx.view(-1, kl.D_i)[wrows] = self._indexer_keys_batch(lat, params, e_t)
+                        if not kl.quant:
+                            kl.pool_c.view(-1, kl.D_c)[wrows] = lat[:, :kl.D_c]
+                            kl.pool_r.view(-1, kl.D_r)[wrows] = lat[:, kl.D_c:]
+                        else:
+                            stage[j_t, w_t] = lat
+                if kl.quant:
+                    ext.dsv4_pool_quant_scatter(
+                        stage, kl.pool_c_view(), kl.pool_s.view(-1, kl.G), kl.pool_r.view(-1, kl.D_r),
+                        bt_b, 0, a_pos, m, S, kl.epp)
             else:
                 ext.dsv4_compress(
                     comp_kv, comp_gate, rsl.comp_buf_kv, rsl.comp_buf_gate,
                     rsl.comp_ovl, comp.ape, comp.fused_norm_w, comp.norm.rms_norm_eps,
                     comp.fused_inv_freq, kl.pool_c.view(-1, kl.D_c), kl.pool_r.view(-1, kl.D_r),
-                    0, a_pos, m, a_slots, bt_st, kl.epp, False)
+                    0, a_pos, m, a_slots, bt_b, kl.epp, False)
             if self.layer_type == "csa":
                 ext.dsv4_compress(
                     idx_kv, idx_gate, rsl.idx_buf_kv, rsl.idx_buf_gate,
                     rsl.idx_ovl, idx.ape, idx.fused_norm_w, idx.norm.rms_norm_eps,
                     idx.fused_inv_freq, kl.pool_idx.view(-1, kl.D_i), None,
-                    0, a_pos, m, a_slots, bt_st, kl.epp, False)
+                    0, a_pos, m, a_slots, bt_b, kl.epp, False)
+            if kl.replicas:
+                bsh = params.setdefault("dsv4_shared_batch", {})
+                rows_map = bsh.setdefault("rows", {})
+                pulled = bsh.get("rows_pulled")
+                if pulled is not None:
+                    pulled.difference_update({k for k in pulled if k[0] == self.layer_idx})
+                if e_ids is None:
+                    j_ids, e_ids = [], []
+                    for i in range(B):
+                        for e in range(pos_l[i] // m, ec_l[i]):
+                            j_ids.append(i)
+                            e_ids.append(e)
+                    if e_ids:
+                        je = torch.tensor([j_ids, e_ids], dtype = torch.long, device = device)
+                        wrows = bt_b[je[0], je[1] // kl.epp].long() * kl.epp + (je[1] % kl.epp)
+                if e_ids:
+                    rows_map[self.layer_idx] = (wrows, mark_written(device), j_ids, e_ids)
+                else:
+                    rows_map.pop(self.layer_idx, None)
+        elif self.kv_source is not None:
+            if kl.device is not None and torch.device(kl.device) != torch.device(device):
+                kl = self._local_pool_batch(kl, params, bt_b, device)
+            assert kl.pool_r.device == device, f"{self.key}: shared pool on another device"
 
-        if self.compressor is not None and self.layer_type == "csa":
-            if True:
-                # Unified selection for ALL rows: for jobs still under index_topk the
-                # bounded top-k IS the causal identity set (ascending) -- no dense/gathered
-                # regime split
+        if topk_regime:
+            if self.indexer_mode == "full":
+                bsh = params.setdefault("dsv4_shared_batch", {})
+                moved = bsh.get("moved")
+                if moved is not None:
+                    drop_keys = ("topk", "cand_idx") if self.candidate_mode == "source" else ("topk",)
+                    for mk in [k for k in moved if k[0] in drop_keys]:
+                        del moved[mk]
                 Hi, Di = self.index_n_heads, self.index_head_dim
                 qi = q_idx.view(B, S, Hi, Di)
                 ext.rope(
                     qi[..., -self.rope_head_dim:], qi[..., -self.rope_head_dim:],
                     None, None, self.inv_freq_compress, 0, a_pos, None,
                     int(RopeStyle.GPTJ), 1.0, None, None, 1e-6, 0.0, 0.0, 0, 1, 0)
-                wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
-                self.idx_weights.inner.bc.run(x.view(R, -1), wts)
-                # The score stride and the tile alignment both follow the kv tile, which the
-                # ladder may shrink on small-smem devices (smem.py)
-                from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
-                def i_args(bn):
-                    s_max = -(-kl.capacity // bn) * bn
-                    scores = g_tensor_cache.get(device, (R, s_max), torch.half, "dsv4_b_scores")
-                    args = (qi.view(R, Hi, Di), wts.view(R, Hi), kl.pool_idx.view(-1, Di),
-                            scores, a_ec, R, a_pos, a_ec, bt_st, bt_st.stride(0))
-                    consts = dict(
-                        H_i = Hi, H_pad = max(triton.next_power_of_2(Hi), 16), D_i = Di,
-                        S_stride = s_max, compress_rate = m,
-                        scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = bn,
-                        SEQ = S, MULTIROW = 1, EPP = kl.epp,
-                        DEBUG_BOUNDS = 1 if dsa_debug_bounds else 0,
-                        DEBUG_PAGES = kl.num_pages if dsa_debug_bounds else 0)
-                    return s_max, scores, args, consts
-                with torch.cuda.device(device):
-                    def probe(bn):
-                        _, _, args, consts = i_args(bn)
-                        return shared_bytes(_dsa_indexer_fewq_kernel, args, **consts, num_warps = 8, num_stages = 2)
-                    idx_bn = pick_config(device, "dsv4_indexer_fewq", (Hi, Di, m, S, kl.epp, kl.capacity), halving_ladder(128), probe)
-                    s_max, scores, args, consts = i_args(idx_bn)
-                    _dsa_indexer_fewq_kernel[(R, triton.cdiv(s_max, idx_bn))](*args, **consts, num_warps = 8, num_stages = 2)
-                indices = g_tensor_cache.get(device, (R, kp), torch.int32, "dsv4_b_idx")
-                # Per-row scan bound from the state array: each row reads only its own
-                # causal region, so the score buffer needs no -inf backfill
-                ext.dsa_topk(scores, indices, self.index_topk, a_ec, S)
+                wts = self.idx_weights.forward(x.view(1, R, -1), params).view(R, Hi)
+                bs = self.candidate_block_size
+                cand_mode = self.candidate_mode if max_ec > self.candidate_topk_blocks * bs else None
+                indices = torch.empty((R, kp), dtype = torch.int32, device = device)
+                if cand_mode == "use":
+                    cand_idx = bsh["cand_idx"]
+                    if cand_idx.device != device:
+                        cand_idx = self._local_copy(bsh, "cand_idx", cand_idx, bsh["cand_written"], device)
+                    scores = dsa_indexer_cand_scores(
+                        qi.view(R, Hi, Di), wts, kl.pool_idx.view(-1, Di), cand_idx, bs,
+                        a_pos, m, a_ec, block_table = bt_b, epp = kl.epp, multirow_seq = S,
+                    )
+                    ext.dsa_topk(scores, indices, min(self.index_topk, scores.shape[1]), None, 0)
+                    c_pos = indices.clamp(min = 0)
+                    blk = torch.gather(cand_idx, 1, (c_pos // bs).long())
+                    indices.copy_(torch.where(indices < 0, indices, blk * bs + (c_pos % bs).int()))
+                else:
+                    from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
+                    s_pad = triton.cdiv(max(max_ec, 1), 128) * 128
+                    s_stride = max(128, triton.next_power_of_2(s_pad))
+                    if s_stride <= 16384:
+                        scores = g_tensor_cache.get_scratch(
+                            device, R * s_stride, torch.half, "dsv4_b_scores", R
+                        ).view(R, s_stride)
+                    else:
+                        scores = torch.empty((R, s_stride), dtype = torch.half, device = device)
+                    if cand_mode == "source" and min(ec_l) < max_ec:
+                        scores[:, min(ec_l):max_ec].fill_(-float("inf"))
+                    def i_args(bn):
+                        args = (qi.view(R, Hi, Di), wts, kl.pool_idx.view(-1, Di),
+                                scores, a_ec, R, a_pos, a_ec, bt_b, bt_b.stride(0))
+                        consts = dict(
+                            H_i = Hi, H_pad = max(triton.next_power_of_2(Hi), 16), D_i = Di,
+                            S_stride = s_stride, compress_rate = m,
+                            scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = bn,
+                            SEQ = S, MULTIROW = 1, EPP = kl.epp,
+                            DEBUG_BOUNDS = 1 if dsa_debug_bounds else 0,
+                            DEBUG_PAGES = kl.num_pages if dsa_debug_bounds else 0)
+                        return args, consts
+                    with torch.cuda.device(device):
+                        def probe(bn):
+                            args, consts = i_args(bn)
+                            return shared_bytes(_dsa_indexer_fewq_kernel, args, **consts, num_warps = 8, num_stages = 2)
+                        idx_bn = pick_config(
+                            device, "dsv4_indexer_fewq", (Hi, Di, m, S, kl.epp, s_stride),
+                            halving_ladder(128), probe,
+                        )
+                        args, consts = i_args(idx_bn)
+                        _dsa_indexer_fewq_kernel[(R, triton.cdiv(max(max_ec, 1), idx_bn))](
+                            *args, **consts, num_warps = 8, num_stages = 2,
+                        )
+                    ext.dsa_topk(scores, indices, self.index_topk, a_ec, S)
+                    if cand_mode == "source":
+                        ninf = -float("inf")
+                        nf = max_ec // bs
+                        full = scores[:, :nf * bs].unflatten(1, (nf, bs))
+                        tail = scores[:, nf * bs : max_ec]
+                        tail_max = F.pad(tail, (0, bs), value = ninf).amax(dim = -1, keepdim = True)
+                        blk = torch.cat((full.amax(dim = -1), tail_max), dim = 1)
+                        row_pos = a_pos.repeat_interleave(S) + torch.arange(
+                            S, dtype = torch.int32, device = device
+                        ).repeat(B)
+                        last = ((row_pos + 1) // m - 1).clamp_(min = 0)
+                        top = blk.scatter_(1, (last // bs).unsqueeze(1).long(), float("inf")).topk(
+                            self.candidate_topk_blocks, dim = 1
+                        )
+                        ci_raw = torch.where(top.values == ninf, 0x7FFFFFFF, top.indices.to(torch.int32))
+                        ci_sorted = ci_raw.sort(dim = 1).values
+                        bsh["cand_idx"] = torch.where(ci_sorted == 0x7FFFFFFF, -1, ci_sorted)
+                if self.indexer is None:
+                    bsh["topk"] = indices
+                    if not self.tp_mode:
+                        bsh["topk_written"] = mark_written(device)
+                        if cand_mode == "source":
+                            bsh["cand_written"] = bsh["topk_written"]
+            else:
+                bsh = params["dsv4_shared_batch"]
+                indices = bsh["topk"]
+                if indices.device != device:
+                    indices = self._local_copy(bsh, "topk", indices, bsh["topk_written"], device)
 
-        # Paged pools: the split kernel reads one block-table row per job from the fixed
-        # (B, num_pages) static
+        # Paged pools: the split kernel reads one block-table row per job
         qc = None
-        if self.compressor is not None:
-            bt = bt_st
+        if self.kv_source is not None:
+            bt_attn = bt_b
             epp = kl.epp
             pool_c = kl.pool_c_view()
             pool_r = kl.pool_r.view(-1, self.rope_head_dim)
@@ -1714,19 +1874,20 @@ class DSV4Attention(Module):
             pool_c = g_tensor_cache.get(device, (1, self.head_dim - self.rope_head_dim),
                                         torch.half, "dsv4_b_pc0")
             pool_r = g_tensor_cache.get(device, (1, self.rope_head_dim), torch.half, "dsv4_b_pr0")
-            bt = g_tensor_cache.get(device, (1, 1), torch.int32, "dsv4_b_bt0")
+            bt_attn = g_tensor_cache.get(device, (1, 1), torch.int32, "dsv4_b_bt0")
 
         hpg = self.num_q_heads // self.o_groups
         out = dsa_attn(
             q.view(R, self.num_q_heads, self.head_dim).half().contiguous(),
-            pool_c, pool_r, bt, sinks = self.sinks,
+            pool_c, pool_r, bt_attn, sinks = self.sinks,
             ring = rsl.ring, kv_chunk = kv.reshape(R, self.head_dim),
             win_len = w, indices = indices,
             compress_rate = m, scale = self.sm_scale,
             derot_inv_freq = self._rope_type_neg(), groups = self.o_groups, group_major = True,
             page_size = epp, qc = qc,
-            out = g_tensor_cache.get(device, (self.o_groups, R, hpg * self.head_dim),
-                                     torch.half, "dsv4_b_out"),
+            out = g_tensor_cache.get_scratch(
+                device, self.o_groups * R * hpg * self.head_dim, torch.half, "dsv4_b_out", R
+            ).view(self.o_groups, R, hpg * self.head_dim),
             multirow = dict(
                 q_pos = a_pos, win_floor = a_floor, ring_beg = a_beg, pool_len = a_ec,
                 k_len = a_klen, slot_ids = a_slots,
@@ -1737,26 +1898,28 @@ class DSV4Attention(Module):
         # Ring appends (shift already applied in the prepass): batched, slot-indexed
         ext.dsv4_ring_append(kv.reshape(R, self.head_dim), rsl.ring, a_pos, a_beg, a_slots)
         return self._project_o_grouped(out.unsqueeze(1), params, out_dtype,
-                                       mgemm_out = True).view(B, S, -1)
+                                       mgemm_out = False).view(B, S, -1)
 
-    def _project_batch(self, x, params, rsg, a_pos = None):
+    def _project_batch(self, x, params, rsg, a_pos = None, need_q_idx = None):
         """One projection pass over all B * S rows for the batched cached path. Returns
         (q_res (1, R, q_lora), q (B, S, H, hd) roped, kv (B, S, 1, hd) roped+normed,
-        comp_kv/gate (R, Wc), idx_kv/gate (R, Wi), q_idx (1, R, Hi * Di) or None), or None
-        to decline (mixed-format fans handle their own decline; plain Linears always work)."""
+        comp_kv/gate (R, Wc), idx_kv/gate (R, Wi), q_idx (1, R, Hi * Di) or None)."""
         B, S, _ = x.shape
         rows = B * S
         if not self.x_fan_ready:
             self._build_x_fan()
         xf = x.view(1, rows, -1)
         comp_kv = comp_gate = idx_kv = idx_gate = q_idx = None
-        need_q_idx = self.indexer is not None
+        if need_q_idx is None:
+            need_q_idx = self.indexer is not None
 
         if self.x_fan is not None and rows <= 32:
             f = self.x_fan
             shapes = [(self.q_a.out_features,), (self.head_dim,)]
             if self.compressor is not None:
-                shapes += [(self.compressor.wkv.out_features,)] * 2
+                shapes.append((self.compressor.wkv.out_features,))
+                if self.compressor.wgate is not None:
+                    shapes.append((self.compressor.wgate.out_features,))
             if self.indexer is not None:
                 shapes += [(self.indexer.wkv.out_features,)] * 2
             fouts, cptr, ahad = self._fan_outs(f, "x", rows, shapes)
@@ -1764,17 +1927,19 @@ class DSV4Attention(Module):
                 xf, f["trellis"], fouts[0].view(1, rows, -1), f["suh"], ahad, f["svh"],
                 f["idx"], None, f["K"], -1, f["mcg"], f["mul1"], -1, -1, 0, 1,
                 f["n"], cptr)
-            q_res = g_tensor_cache.get(x.device, (rows, self.q_a.out_features),
-                                       torch.half, "dsv4_b_qres")
-            ext.rms_norm(fouts[0], self.q_norm.weight, q_res, self.q_norm.rms_norm_eps,
-                         self.q_norm.constant_bias, self.q_norm.constant_scale,
-                         False, False)
-            q_res = q_res.view(1, rows, -1)
+            q_res = self.q_norm.forward(fouts[0].view(1, rows, -1), params, out_dtype = torch.half)
             kv = fouts[1]
+            fi = 2
             if self.compressor is not None:
-                comp_kv, comp_gate = fouts[2], fouts[3]
+                comp_kv = fouts[fi]
+                fi += 1
+                if self.compressor.wgate is not None:
+                    comp_gate = fouts[fi]
+                    fi += 1
+                else:
+                    comp_gate = comp_kv
             if self.indexer is not None:
-                idx_kv, idx_gate = fouts[4], fouts[5]
+                idx_kv, idx_gate = fouts[fi], fouts[fi + 1]
         else:
             q_res = self.q_norm.forward(self.q_a.forward(xf, params), params, out_dtype = torch.half)
             kv = self.wkv.forward(xf, params)[0]
@@ -1782,7 +1947,8 @@ class DSV4Attention(Module):
                 if not self.compressor.fused_ready:
                     self.compressor._build_fused()
                 comp_kv = self.compressor.wkv.forward(xf, params)[0]
-                comp_gate = self.compressor.wgate.forward(xf, params)[0]
+                comp_gate = self.compressor.wgate.forward(xf, params)[0] \
+                    if self.compressor.wgate is not None else comp_kv
             if self.indexer is not None:
                 if not self.indexer.fused_ready:
                     self.indexer._build_fused()
@@ -1817,13 +1983,24 @@ class DSV4Attention(Module):
         positions = a_pos if a_pos is not None else \
             torch.tensor([rs.position for rs in rsg[:B]], dtype = torch.int32,
                          device = x.device)
-        ext.rope(
-            q, q, kv, kv,
-            self._rope_type(), 0, positions, None,
-            int(RopeStyle.GPTJ), 1.0, self.q_ones, self.kv_norm_w,
-            self.rms_norm_eps, 0.0, 0.0, 0, 1,
-            self.head_dim - self.rope_head_dim,
-        )
+        if not self.q_head_norm:
+            rd = self.rope_head_dim
+            _ext_rope(q[..., -rd:], self._rope_type(), 0, positions = positions)
+            ext.rope(
+                kv, kv, None, None,
+                self._rope_type(), 0, positions, None,
+                int(RopeStyle.GPTJ), 1.0, self.kv_norm_w, None,
+                self.rms_norm_eps, 0.0, 0.0, 0, 1,
+                self.head_dim - rd,
+            )
+        else:
+            ext.rope(
+                q, q, kv, kv,
+                self._rope_type(), 0, positions, None,
+                int(RopeStyle.GPTJ), 1.0, self.q_ones, self.kv_norm_w,
+                self.rms_norm_eps, 0.0, 0.0, 0, 1,
+                self.head_dim - self.rope_head_dim,
+            )
         return q_res, q, kv, comp_kv, comp_gate, idx_kv, idx_gate, q_idx
 
 
@@ -1870,7 +2047,7 @@ class DSV4Attention(Module):
             self._build_x_fan()
 
         converting = any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
-        use_fan = self.x_fan is not None and seq <= 32 and not converting
+        use_fan = self.x_fan is not None and self.q_head_norm and seq <= 32 and not converting
         ec = (pos0 + seq) // self.compress_rate if self.kv_source is not None else 0
         topk_regime = self.indexer_mode is not None and ec > self.index_topk
         q_idx_pre = None

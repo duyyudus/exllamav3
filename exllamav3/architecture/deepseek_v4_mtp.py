@@ -443,9 +443,19 @@ class DeepseekV4MTPModel(Model):
 
     def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:
         """Trunk head over all block positions at once, then the sequential greedy loop
-        with the markov bigram bias. Returns (bsz, block + 1) ids [seed, drafts...]; the
-        generator crops the seed."""
+        with the markov bigram bias. Returns (bsz, s + 1) ids [seed, drafts...]; the
+        generator crops the seed. When params["draft_window"] trims the verified window
+        below the diffusion block size (and full-block stats/calibration aren't requested),
+        only the kept prefix is projected through lm_head, markov_w2, and confidence."""
         import torch.nn.functional as F
+        draft_window = params.get("draft_window")
+        if (
+            draft_window is not None
+            and 0 < draft_window < state.shape[1]
+            and self._conf_stats is None
+            and not params.get("export_draft_conf")
+        ):
+            state = state[:, :draft_window].contiguous()
         if self.own_head is not None:
             lm = self.own_head
         else:
@@ -476,7 +486,10 @@ class DeepseekV4MTPModel(Model):
         # position; the generator clamps its window to the longest all-confident prefix
         # (batch max), 0 = skip drafting this round
         cdev = self.confidence.device
-        xpre = to_dev(params["dspark_prenorm"].half(), cdev)
+        xpre_src = params["dspark_prenorm"]
+        if xpre_src.shape[1] > s:
+            xpre_src = xpre_src[:, :s]
+        xpre = to_dev(xpre_src.half().contiguous(), cdev)
         me = to_dev(torch.stack(embs, dim = 1), cdev).half()
         conf = self.confidence.forward(torch.cat((xpre, me), dim = -1), params)
         cs_rows = torch.sigmoid(conf.float().reshape(b, s)).tolist()

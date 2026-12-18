@@ -200,6 +200,8 @@ _STATS_MIN_STEPS = 64         # decode steps a session needs before its profile 
 _PROMOTE_BUDGET = 6         # shared promotion budget multiplier per active CUDA device (overridable via EXL3_MOE_CPU_PROMOTE_BUDGET)
 _PROMOTE_RATIO = 1.5        # a miss is promoted when its decayed count is this many times the victim's
 _PROMOTE_DECAY = 0.98       # per-step decay of the hit counts
+_PROMOTE_PRIOR = os.environ.get("EXL3_MOE_CPU_PROMOTE_PRIOR", "1") != "0"
+_PROMOTE_PRIOR_CAP = float(os.environ.get("EXL3_MOE_CPU_PROMOTE_PRIOR_CAP", "8.0"))
 
 
 def _promote_budget(num_devices: int) -> int:
@@ -236,6 +238,9 @@ class _PromoteState:
         self.snap = torch.zeros((n, e), dtype = torch.float).pin_memory()
         self.snap_np = self.snap.numpy()
         self.prev = np.zeros((n, e), dtype = np.float32)
+        for i, m in enumerate(self.modules):
+            if getattr(m, "_split_hist", None) is not None:
+                self.prev[i, :m.num_experts] = m._split_hist.detach().cpu().numpy()
         self.inf = np.full((n, e), np.inf, dtype = np.float32)
         self.busy = np.zeros((n, e), dtype = bool)
         self.devices = sorted({torch.device(m.device).index or 0 for m in self.modules})
@@ -409,7 +414,12 @@ def _split_promote_step(ip, modules, rows):
             if not k:
                 continue
             cand = np.where(quiet[i], ps.prev[i], ps.inf[i])
-            rs = [int(np.argmin(cand))] if k == 1 else np.argsort(cand)[:k].tolist()
+            # Break ties highest-index first: in hot-to-cold permuted order, low indices are the
+            # globally hottest profiled experts and high indices are the coldest GPU residents.
+            cand_rev = cand[::-1]
+            w = cand.shape[0]
+            rs = [w - 1 - int(np.argmin(cand_rev))] if k == 1 \
+                else [w - 1 - int(x) for x in np.argsort(cand_rev, kind = "stable")[:k]]
             host, first = m.cpu_host, m.cpu_split_first
             dev = torch.device(m.device)
             for r in rs:
@@ -642,6 +652,16 @@ class BlockSparseMLP_CPU:
             mp = [r if r < first - spares else first + (r - (first - spares)) for r in range(self.num_experts)]
             self._split_map = torch.tensor(mp, dtype = torch.long, device = dev)
             self._split_hist = torch.zeros(self.num_experts, dtype = torch.float, device = dev)
+            seed_counts = getattr(self, "_split_seed_counts", None)
+            if _PROMOTE_PRIOR and spares > 0 and seed_counts is not None:
+                res_end = first - spares
+                if res_end > 0:
+                    # Gentle rank-preserving prior above the coldest resident's baseline so the
+                    # coldest resident still starts at 0.0 (no adaptation delay) while top universal
+                    # experts are not evicted ahead of cold residents on startup.
+                    base = seed_counts[res_end - 1]
+                    prior = [min(max(seed_counts[r] - base, 0.0), _PROMOTE_PRIOR_CAP) for r in range(res_end)]
+                    self._split_hist[:res_end].copy_(torch.tensor(prior, dtype = torch.float, device = dev))
             self._split_selcpu_t = None
             self._swap_tick_count = 0      # steps since the last placement sweep (the sweep zeroes it)
             self._split_step_count = 0     # steps since load: the profile save gates on this one
@@ -675,6 +695,7 @@ class BlockSparseMLP_CPU:
                 self._split_map = None
                 self._split_hist = None
                 self._split_pending = None
+                self._split_seed_counts = None
                 self.config.infer_params.moe_cpu_promote_state = None
         if self.cpu_offload:
             host = getattr(self, "cpu_host", None)
@@ -962,6 +983,7 @@ class BlockSparseMLP_CPU:
         # 37.5% uniform, cutting the CPU share per layer ~4.5x
         self._split_perm = None
         self._split_seeded = False
+        self._split_seed_counts = None
         self._split_saved_lists = (self.gates, self.ups, self.downs)
         # Dynamic placement (default; EXL3_MOE_CPU_SWAP=0 disables): both the GPU's E - k
         # slots and the worker's k slots hold a CHANGING set of experts; a per-layer
@@ -1007,6 +1029,7 @@ class BlockSparseMLP_CPU:
             self.ups = [self.ups[e] for e in perm]
             self.downs = [self.downs[e] for e in perm]
             self._split_seeded = True
+            self._split_seed_counts = [float(counts[e]) for e in perm]
 
         self.device = torch.device(device)
 

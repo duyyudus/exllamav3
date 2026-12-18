@@ -8,7 +8,7 @@ from ...util.device_copy import to_device
 from ...modules.dsv4 import DSV4Attention
 from ...modules.attention_fn.dsa_triton import dsa_attn
 from ...util.rope import RopeStyle
-from ...util.tensor import get_for_device
+from ...util.tensor import get_for_device, g_tensor_cache
 from ...constants import PAGE_SIZE
 
 import os
@@ -60,6 +60,40 @@ class DSparkAttention(DSV4Attention):
     """
 
     @override
+    def unload(self):
+        self._dspark_mr_state = None
+        super().unload()
+
+
+    def _stage_dspark_multirow(self, device, pos_l, floor_l, beg_l, slot_l):
+        """Stage per-job NC_BLOCK metadata through an 8-slot pinned ring into a device
+        (5, cap) int32 tensor (q_pos, win_floor, ring_beg, zero, slot_ids) via one
+        contiguous async H2D copy."""
+        B = len(pos_l)
+        st = getattr(self, "_dspark_mr_state", None)
+        if st is None or st["cap"] < B or st["dev"] != device:
+            cap = max(B, 8)
+            st = dict(
+                dev = device,
+                cap = cap,
+                pins = [torch.zeros((5, cap), dtype = torch.int32, pin_memory = True) for _ in range(8)],
+                pin_i = 0,
+                arr = torch.zeros((5, cap), dtype = torch.int32, device = device),
+            )
+            self._dspark_mr_state = st
+        pin = st["pins"][st["pin_i"]]
+        st["pin_i"] = (st["pin_i"] + 1) % len(st["pins"])
+        for i in range(B):
+            pin[0, i] = pos_l[i]
+            pin[1, i] = floor_l[i]
+            pin[2, i] = beg_l[i]
+            pin[4, i] = slot_l[i]
+        st["arr"].copy_(pin, non_blocking = True)
+        arr = st["arr"]
+        return arr[0, :B], arr[1, :B], arr[2, :B], arr[3, :B], arr[4, :B]
+
+
+    @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         """Draft-block forward: x (bsz, block, hidden) fp16 (collapsed+normed stream mix).
         Block token positions are cache_seqlens[r] + j; every block query sees the SAME
@@ -69,7 +103,8 @@ class DSparkAttention(DSV4Attention):
         bsz, s, _ = x.shape
         device = x.device
         rsg = params["recurrent_states"]
-        rsl = self._get_rsl(rsg[0], (self.layer_idx, params.get("layer_instance", 0)))
+        layer_instance = (self.layer_idx, params.get("layer_instance", 0))
+        rsl = self._get_rsl(rsg[0], layer_instance)
         seqlens = params["cache_seqlens"]                       # host values
         H, D, rd = self.num_q_heads, self.head_dim, self.rope_head_dim
         positions = get_for_device(params, "cache_seqlens", device)
@@ -80,14 +115,83 @@ class DSparkAttention(DSV4Attention):
             fp8_fake_quant_(kv[..., : D - rd])
 
         hpg = H // self.o_groups
-        pc0 = x.new_empty((1, D - rd), dtype = torch.half)
-        pr0 = x.new_empty((1, rd), dtype = torch.half)
-        bt0 = torch.zeros((1, 1), dtype = torch.int32, device = device)
-        outs = []
+        R = bsz * s
+        pc0 = g_tensor_cache.get(device, (1, D - rd), torch.half, "dspark_pc0")
+        pr0 = g_tensor_cache.get(device, (1, rd), torch.half, "dspark_pr0")
+        bt0 = g_tensor_cache.get(device, (1, 1), torch.int32, "dspark_bt0")
 
-        # TODO: Batched DSpark-attn fwd
+        if bsz == 1:
+            rs = rsg[0]
+            p0 = int(seqlens[0])
+            assert rs.position == p0, f"{self.key}: draft state at {rs.position}, K/V position {p0}"
+            hist = min(self.sliding_window, p0)
+            assert p0 - rs.window_beg >= hist, f"{self.key}: window rows not resident"
+            out = dsa_attn(
+                q.view(s, H, D).half().contiguous(),
+                pc0, pr0, bt0,
+                sinks = self.sinks,
+                ring = rsl.ring[rs.slot],
+                kv_chunk = kv.view(s, D).contiguous(),
+                win_len = hist + s,
+                win_floor = p0 - hist,
+                ring_beg = rs.window_beg,
+                pool_len = 0,
+                q_pos0 = p0,
+                compress_rate = 1,
+                scale = self.sm_scale,
+                derot_inv_freq = self._rope_type_neg(),
+                groups = self.o_groups,
+                group_major = True,
+                nc_block = True,
+            )
+            return self._project_o_grouped(out.unsqueeze(1), params, out_dtype).view(1, s, -1)
+
+        # Batched NC_BLOCK forward when all jobs share the same cache layer state
+        same_cache = all(self._get_rsl(rsg[r], layer_instance) is rsl for r in range(1, bsz))
+        if same_cache:
+            pos_l, floor_l, beg_l, slot_l = [], [], [], []
+            max_hist = 0
+            for r in range(bsz):
+                rs = rsg[r]
+                p0 = int(seqlens[r])
+                assert rs.position == p0, f"{self.key}: draft state at {rs.position}, K/V position {p0}"
+                hist = min(self.sliding_window, p0)
+                assert p0 - rs.window_beg >= hist, f"{self.key}: window rows not resident"
+                if hist > max_hist:
+                    max_hist = hist
+                pos_l.append(p0)
+                floor_l.append(p0 - hist)
+                beg_l.append(rs.window_beg)
+                slot_l.append(rs.slot)
+            a_pos, a_floor, a_beg, a_zero, a_slots = self._stage_dspark_multirow(
+                device, pos_l, floor_l, beg_l, slot_l
+            )
+            out = dsa_attn(
+                q.view(R, H, D).half().contiguous(),
+                pc0, pr0, bt0,
+                sinks = self.sinks,
+                ring = rsl.ring,
+                kv_chunk = kv.view(R, D).contiguous(),
+                win_len = max_hist + s,
+                pool_len = 0,
+                compress_rate = 1,
+                scale = self.sm_scale,
+                derot_inv_freq = self._rope_type_neg(),
+                groups = self.o_groups,
+                group_major = True,
+                nc_block = True,
+                multirow = dict(
+                    q_pos = a_pos, win_floor = a_floor, ring_beg = a_beg,
+                    pool_len = a_zero, k_len = a_zero, slot_ids = a_slots,
+                    ring_stride = rsl.ring_rows * D, seq = s,
+                ),
+            )
+            return self._project_o_grouped(out.unsqueeze(1), params, out_dtype).view(bsz, s, -1)
+
+        outs = []
         for r in range(bsz):
             rs = rsg[r]
+            rsl_r = self._get_rsl(rs, layer_instance)
             p0 = int(seqlens[r])
             assert rs.position == p0, f"{self.key}: draft state at {rs.position}, K/V position {p0}"
             hist = min(self.sliding_window, p0)
@@ -96,7 +200,7 @@ class DSparkAttention(DSV4Attention):
                 q[r].half().contiguous(),
                 pc0, pr0, bt0,
                 sinks = self.sinks,
-                ring = rsl.ring[rs.slot],
+                ring = rsl_r.ring[rs.slot],
                 kv_chunk = kv[r].contiguous(),
                 win_len = hist + s,
                 win_floor = p0 - hist,
@@ -107,12 +211,12 @@ class DSparkAttention(DSV4Attention):
                 scale = self.sm_scale,
                 derot_inv_freq = self._rope_type_neg(),
                 groups = self.o_groups,
+                group_major = True,
                 nc_block = True,
                 out = torch.empty((self.o_groups, s, hpg * D), dtype = torch.half, device = device),
             ))
-        o = torch.stack(outs, dim = 0).permute(0, 2, 1, 3)      # (bsz, s, G, hpg * D)
-        o = torch.cat([self.wo_a[g].forward(o[:, :, g].contiguous(), params) for g in range(self.o_groups)], dim = -1)
-        return self.wo_b.forward(o, params, out_dtype = out_dtype or self.out_dtype)
+        out = torch.cat(outs, dim = 1)                          # (G, R, hpg * D)
+        return self._project_o_grouped(out.unsqueeze(1), params, out_dtype).view(bsz, s, -1)
 
 
     def project_rows(self, main_x: torch.Tensor, params: dict) -> torch.Tensor:

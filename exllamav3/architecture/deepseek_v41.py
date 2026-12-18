@@ -209,6 +209,7 @@ class DeepseekV41Model(DeepseekV4Model):
         # an earlier pipelined chunk that still holds a reference to the previous dict
         if "quant_preserve" not in params:
             params.pop("dsv4_shared", None)
+            params.pop("dsv4_shared_batch", None)
         return prepare_for_attn(input_ids, params)
 
     @override

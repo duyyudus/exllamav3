@@ -53,7 +53,7 @@ from . import dsa_mqa
 
 @triton.jit(do_not_specialize = [
     "k_len", "win_len", "pool_len", "num_pages_per_row", "q_pos0", "R",
-    "win_floor", "ring_beg",
+    "win_floor", "ring_beg", "ring_stride", "seq_len",
 ], debug = dsa_debug_bounds)
 def _dsa_attn_kernel(
     q,                   # (R, H, D_c + D_r) fp16 token-major, rope slice pre-rotated
@@ -67,15 +67,17 @@ def _dsa_attn_kernel(
     sinks,               # (H,) fp32 (HAS_SINKS)
     derot_inv_freq,      # (D_r // 2,) fp32 epilogue frequency table (DEROTATE)
     out,                 # (R, H, D_c + D_r) fp16, or (H / HPG, R, HPG * D) when HPG > 0
-    k_len,               # runtime: valid gathered entries per row
+    k_len,               # runtime: valid gathered entries per row (or per-job i32 ptr if MULTIROW)
     win_len,             # runtime: sliding window width
-    pool_len,            # runtime: pool entry count (DENSE_POOL bound base)
+    pool_len,            # runtime: pool entry count (or per-job i32 ptr if MULTIROW)
     num_pages_per_row,   # runtime
-    q_pos0,              # runtime: absolute position of query row 0 (window/DENSE_POOL
-                         # bounds and DEROTATE query position base)
+    q_pos0,              # runtime: absolute position of query row 0 (or per-job i32 ptr if MULTIROW)
     R,                   # runtime: query row count (HPG group stride)
-    win_floor,           # runtime: lowest absolute position visible to the window
-    ring_beg,            # runtime: absolute position of ring row 0
+    win_floor,           # runtime: lowest absolute position visible to the window (or per-job i32 ptr)
+    ring_beg,            # runtime: absolute position of ring row 0 (or per-job i32 ptr)
+    slot_ids,            # MULTIROW: (B,) i32 ring slot per job (else ignored, pass 0)
+    ring_stride,         # MULTIROW: ring slot stride in elements
+    seq_len,             # MULTIROW: rows per job (runtime to share one compile across S)
     pool_s,              # (pages * page_size, D_c // 32) fp16 group scales (QC > 0)
     h32,                 # (32, 32) fp16 H32 / sqrt(32) (QC > 0)
     H: tl.constexpr,
@@ -94,11 +96,12 @@ def _dsa_attn_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_W: tl.constexpr,         # window tile; smaller than BLOCK_N (two-source smem)
+    MULTIROW: tl.constexpr = 0,
     DEBUG_BOUNDS: tl.constexpr = 0,
     DEBUG_PAGES: tl.constexpr = 0,
     NC_BLOCK: tl.constexpr = 0,    # DSpark draft mode: every row sees the SAME range
-                                   # [win_floor, q_pos0 + R) (window history ++ whole
-                                   # chunk, non-causal); history rows come from the ring
+                                   # [win_floor, q_pos0 + (seq_len if MULTIROW else R)) (window
+                                   # history ++ whole block, non-causal); history from ring
     NC_CHUNK: tl.constexpr = 0,    # non-causal image chunk (DeepSeek-V4 vision): every
                                    # row sees the WHOLE chunk plus its own causal window
                                    # of NC_HIST history rows from the ring; win_len is
@@ -121,6 +124,23 @@ def _dsa_attn_kernel(
     h_blocks = tl.cdiv(H, BLOCK_H)
     row = pid // h_blocks
     h_block = pid % h_blocks
+
+    if MULTIROW:
+        job = row // seq_len
+        loc = row % seq_len
+        q_pos0 = tl.load(q_pos0 + job)
+        win_floor = tl.load(win_floor + job)
+        ring_beg = tl.load(ring_beg + job)
+        pool_len = tl.load(pool_len + job)
+        k_len = tl.load(k_len + job)
+        slot = tl.load(slot_ids + job)
+        ring = ring + slot.to(tl.int64) * ring_stride
+        bt_row = job
+        cbase = job * seq_len
+    else:
+        loc = row
+        bt_row = row
+        cbase = 0
 
     offs_h = h_block * BLOCK_H + tl.arange(0, BLOCK_H)
     valid_h = offs_h < H
@@ -162,9 +182,9 @@ def _dsa_attn_kernel(
     # positions [q_abs - win_len + 1, q_abs] clipped to win_floor; rows at abs >= q_pos0
     # come from this chunk's kv rows, older rows from the ring at abs - ring_beg
     if HAS_WINDOW:
-        q_abs = q_pos0 + row
+        q_abs = q_pos0 + loc
         if NC_BLOCK or NC_CHUNK:
-            top = q_pos0 + R - 1
+            top = q_pos0 + (seq_len if MULTIROW else R) - 1
         else:
             top = q_abs
         for n0 in tl.range(0, win_len, BLOCK_W, num_stages = 1):
@@ -176,7 +196,7 @@ def _dsa_attn_kernel(
                 in_range = in_range & ((abs_pos >= q_pos0) | (abs_pos > q_abs - NC_HIST))
             mc = in_range & (abs_pos >= q_pos0)
             mr = in_range & (abs_pos < q_pos0)
-            idx_c = tl.where(mc, abs_pos - q_pos0, 0)
+            idx_c = tl.where(mc, cbase + abs_pos - q_pos0, 0)
             idx_r = tl.where(mr, abs_pos - ring_beg, 0)
             vc = tl.load(kv_chunk + idx_c[:, None] * D + offs_c[None, :],
                          mask = mc[:, None] & valid_c[None, :], other = 0.0) \
@@ -207,7 +227,7 @@ def _dsa_attn_kernel(
 
     # Phase 2: pool entries -- gathered by index list, or dense with causal bound
     if DENSE_POOL:
-        bound = (q_pos0 + row + 1) // compress_rate
+        bound = (q_pos0 + loc + 1) // compress_rate
         n_end = tl.minimum(bound, pool_len)
     else:
         n_end = k_len
@@ -220,7 +240,7 @@ def _dsa_attn_kernel(
         in_range = idx >= 0
         idx_s = tl.where(in_range, idx, 0)
         page = idx_s // page_size
-        phys = tl.load(block_table + row * num_pages_per_row + page, mask = in_range, other = 0)
+        phys = tl.load(block_table + bt_row * num_pages_per_row + page, mask = in_range, other = 0)
         if DEBUG_BOUNDS:
             tl.device_assert(tl.where(in_range, idx_s < pool_len, True), "dsa_attn: entry idx >= pool_len")
             tl.device_assert(tl.where(in_range, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_attn: pool page OOB")
@@ -268,7 +288,7 @@ def _dsa_attn_kernel(
         # caller passes a negated table for de-rotation). Rotation is linear, so applying
         # it after the softmax-weighted sum equals summing rotated rows. Standard GPT-J
         # pairs (2i, 2i+1) via split/rotate/interleave, all in registers, fp32
-        theta = tl.load(derot_inv_freq + tl.arange(0, D_r // 2)) * (q_pos0 + row)
+        theta = tl.load(derot_inv_freq + tl.arange(0, D_r // 2)) * (q_pos0 + loc)
         cos = tl.cos(theta)[None, :]
         sin = tl.sin(theta)[None, :]
         o_e, o_o = tl.split(tl.reshape(o_r, (BLOCK_H, D_r // 2, 2)))
@@ -732,6 +752,82 @@ def _dsa_indexer_fewq_kernel(
     tl.store(scores + r * S_stride + offs_n, acc.to(scores.dtype.element_ty), mask = valid_n)
 
 
+@triton.jit(do_not_specialize = ["R", "q_pos0", "bound_max", "num_pages_per_row", "K_blk", "s_stride", "seq_len"],
+            debug = dsa_debug_bounds)
+def _dsa_indexer_cand_fewq_kernel(
+    q_idx,               # (R, H_i, D_i) fp16, rope applied
+    w,                   # (R, H_i) fp16 raw head weights
+    k_idx,               # (T_pool, D_i) fp16 indexer keys, rope applied; paged when EPP > 0
+    cand_idx,            # (R, K_blk) int32 candidate block ids per query row, -1 padded
+    scores,              # (R, s_stride) fp16 or fp32 out, width >= K_blk * BS
+    R,
+    q_pos0,              # scalar or per-job i32 ptr (MULTIROW)
+    bound_max,           # scalar or per-job i32 ptr (MULTIROW): valid entry count ec
+    block_table,         # EPP > 0: i32 page table, one row per job (row 0 if not MULTIROW)
+    num_pages_per_row,   # EPP > 0, MULTIROW: block table row stride
+    K_blk,               # runtime: candidate blocks per row (cand_idx.shape[1])
+    s_stride,            # runtime: row stride of scores (avoids per-stride recompiles)
+    seq_len,             # runtime: rows per job when MULTIROW (avoids per-S recompiles)
+    H_i: tl.constexpr,
+    H_pad: tl.constexpr,
+    D_i: tl.constexpr,
+    BS: tl.constexpr,                # candidate_block_size
+    compress_rate: tl.constexpr,
+    scale: tl.constexpr,             # D_i ** -0.5 * H_i ** -0.5
+    BLOCK_N: tl.constexpr,
+    MULTIROW: tl.constexpr = 0,      # q_pos0/bound_max are per-job i32 arrays
+    EPP: tl.constexpr = 0,           # pool entries per page; 0 = contiguous k_idx
+    DEBUG_BOUNDS: tl.constexpr = 0,
+    DEBUG_PAGES: tl.constexpr = 0,
+):
+    """Few-query candidate-restricted lightning-indexer scoring: scores each query row's
+    candidate blocks cand_idx[r, :] directly from the paged or contiguous key pool, with
+    zero dense-mask scatter and zero GPU->CPU nonzero() syncs."""
+    r = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    if MULTIROW:
+        job = r // seq_len
+        loc = r % seq_len
+        q_pos0 = tl.load(q_pos0 + job)
+        bound_max = tl.load(bound_max + job)
+        block_table = block_table + job * num_pages_per_row
+    else:
+        loc = r
+    M_cand = K_blk * BS
+    if pid_n * BLOCK_N >= M_cand:
+        return
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, D_i)
+    offs_h = tl.arange(0, H_pad)
+    in_m = offs_n < M_cand
+    blk_pos = offs_n // BS
+    in_blk = offs_n % BS
+    blk_id = tl.load(cand_idx + r * K_blk + blk_pos, mask = in_m, other = -1)
+    ent = blk_id * BS + in_blk
+    bound = tl.minimum((q_pos0 + loc + 1) // compress_rate, bound_max)
+    valid_n = in_m & (blk_id >= 0) & (ent < bound)
+    ent_s = tl.where(valid_n, ent, 0)
+    valid_h = offs_h < H_i
+
+    qh = tl.load(q_idx + (r * H_i + offs_h)[:, None] * D_i + offs_d[None, :],
+                 mask = valid_h[:, None], other = 0.0)                     # (H_pad, D)
+    if EPP > 0:
+        phys = tl.load(block_table + ent_s // EPP, mask = valid_n, other = 0)
+        if DEBUG_BOUNDS:
+            tl.device_assert(tl.where(valid_n, (phys >= 0) & (phys < DEBUG_PAGES), True), "dsa_cand_fewq: pool page OOB")
+        k_rows = phys * EPP + ent_s % EPP
+    else:
+        k_rows = ent_s
+    kt = tl.load(k_idx + k_rows[None, :] * D_i + offs_d[:, None],
+                 mask = valid_n[None, :], other = 0.0)                     # (D, N)
+    logits = tl.dot(qh, kt)                                                # (H_pad, N)
+    wh = tl.load(w + r * H_i + offs_h, mask = valid_h, other = 0.0)
+    acc = tl.sum(tl.maximum(logits, 0.0) * wh[:, None].to(tl.float32), axis = 0) * scale
+
+    acc = tl.where(valid_n, acc, -float("inf"))
+    tl.store(scores + r.to(tl.int64) * s_stride + offs_n, acc.to(scores.dtype.element_ty), mask = in_m)
+
+
 @triton.jit(do_not_specialize = ["num_pages_per_row", "append_len"])
 def _dsa_pool_update_kernel(
     plane,               # flat (pages * page_size, 2 * D) packed [k || gate] rows
@@ -1026,7 +1122,7 @@ def dsa_attn(
         # only each row's own history window
         nc_hist = win_len
         win_len = win_len + R - 1
-    if multirow is not None:
+    if multirow is not None and not nc_block:
         n_splits = n_splits or 8
     if n_splits == 0:
         if R <= 8:
@@ -1113,10 +1209,19 @@ def dsa_attn(
             )
         return out
 
+    if multirow is not None:
+        mr = multirow
+        a_klen, a_pool = mr["k_len"], mr["pool_len"]
+        a_qpos, a_floor, a_beg = mr["q_pos"], mr["win_floor"], mr["ring_beg"]
+        a_slots, a_rstride, a_seq = mr["slot_ids"], mr["ring_stride"], mr["seq"]
+        npr = block_table.shape[1]
+    else:
+        a_klen, a_pool, a_qpos, a_floor, a_beg = k_len, pool_len, q_pos0, win_floor, ring_beg
+        a_slots, a_rstride, a_seq = 0, 0, 1
     m_args = (
         q, ring, kv_chunk, pc_arg, (pool_r.reshape(-1, D_r) if D_r > 0 else pool_r.reshape(-1)),
         block_table, indices, sinks_t, derot_t, out,
-        k_len, win_len, pool_len, npr, q_pos0, R, win_floor, ring_beg, pool_s, h32_t,
+        a_klen, win_len, a_pool, npr, a_qpos, R, a_floor, a_beg, a_slots, a_rstride, a_seq, pool_s, h32_t,
     )
     def m_consts(cfg):
         bh, bn, _ = cfg
@@ -1130,21 +1235,29 @@ def dsa_attn(
             DEROTATE = derotate,
             HPG = hpg,
             BLOCK_H = bh, BLOCK_N = bn, BLOCK_W = 16,
+            MULTIROW = multirow is not None,
             DEBUG_BOUNDS = dbg, DEBUG_PAGES = dbg_pages,
             NC_BLOCK = 1 if nc_block else 0,
             NC_CHUNK = 1 if nc_chunk else 0, NC_HIST = nc_hist,
             Q_SPLIT = 1 if q_split else 0, OUT_LATENT = 1 if out_latent else 0,
             QC = qc_bits,
         )
-    # ROCm: the MQA prefill kernel (dsa_mqa.py) where the shape allows it, at its own tiling
-    if DSA_MQA:
+    # ROCm: the MQA prefill kernel (dsa_mqa.py) where the shape allows it, at its own tiling.
+    # Its signature stays single-row (no slot_ids / ring_stride / seq_len / MULTIROW).
+    if DSA_MQA and multirow is None:
         c = m_consts((block_h, block_n, num_stages))
+        c.pop("MULTIROW", None)
         mqa = dsa_mqa.prefill_eligible(c)
         if mqa is not None:
+            mqa_args = (
+                q, ring, kv_chunk, pc_arg, (pool_r.reshape(-1, D_r) if D_r > 0 else pool_r.reshape(-1)),
+                block_table, indices, sinks_t, derot_t, out,
+                a_klen, win_len, a_pool, npr, a_qpos, R, a_floor, a_beg, pool_s, h32_t,
+            )
             with torch.cuda.device(q.device):
                 grid = (R * (H // mqa[0]) * ((D_c + D_r) // mqa[1]),)
                 dsa_mqa._dsa_prefill_mqa_kernel[grid](
-                    *m_args, **dsa_mqa.prefill_consts(c, mqa), num_warps = dsa_mqa.PREFILL_WARPS, num_stages = 1,
+                    *mqa_args, **dsa_mqa.prefill_consts(c, mqa), num_warps = dsa_mqa.PREFILL_WARPS, num_stages = 1,
                 )
             return out
 
@@ -1157,6 +1270,7 @@ def dsa_attn(
                     ladder.append((bh, bn, ns))
     with torch.cuda.device(q.device):   # layer split: launch on the tensor's device
         pick_key = (H, D_c, D_r, K_pad, has_window, has_sinks, dense_pool, derotate, hpg, dbg,
+                    multirow is not None,
                     bool(nc_block), bool(nc_chunk), nc_hist, bool(q_split), bool(out_latent), qc_bits,
                     num_warps, ladder[0])
         block_h, block_n, num_stages = pick_config(
@@ -1255,3 +1369,79 @@ def dsa_indexer_scores(
             grid = (triton.cdiv(R, block_m), triton.cdiv(max(T, 1), block_n))
             _dsa_indexer_kernel[grid](*t_args, **t_consts((block_m, block_n)), num_warps = num_warps, num_stages = num_stages)
     return scores[:, :T]
+
+
+def dsa_indexer_cand_scores(
+    q_idx,                   # (R, H_i, D_i) fp16, rope applied
+    weights,                 # (R, H_i) fp16 raw head weights
+    k_idx,                   # (T_pool, D_i) fp16 key pool; flat paged pool when block_table given
+    cand_idx,                # (R, K_blk) int32 candidate block ids (-1 padded, sorted ascending)
+    block_size,              # candidate_block_size (e.g. 8)
+    q_pos0,                  # scalar int or per-job (B,) i32 tensor when multirow_seq > 0
+    compress_rate,
+    bound_max,               # scalar int or per-job (B,) i32 tensor when multirow_seq > 0
+    scores = None,
+    block_n = 128,
+    num_warps = 8,
+    num_stages = 2,
+    block_table = None,      # (npr,) or (B, npr) i32 page table
+    epp = 0,                 # pool entries per page (paged mode)
+    scale = None,            # None: D_i ** -0.5 * H_i ** -0.5
+    multirow_seq = 0,        # > 0: MULTIROW mode with SEQ = multirow_seq
+):
+    """Sync-free candidate-restricted indexer scoring for few-query / batched decode rows.
+    Returns (R, K_blk * block_size) fp16 scores with -inf on dropped/OOB/non-causal entries."""
+    R, H_i, D_i = q_idx.shape
+    cand_idx = cand_idx.contiguous()
+    K_blk = cand_idx.shape[1]
+    M_cand = K_blk * block_size
+    if scale is None:
+        scale = D_i ** -0.5 * H_i ** -0.5
+    is_mr = multirow_seq > 0
+    if block_table is None:
+        bt, npr, epp = 0, 0, 0
+    elif is_mr:
+        bt = block_table
+        npr = block_table.stride(0)
+    else:
+        bt = block_table.reshape(-1)
+        npr = 0
+    dbg = 1 if (dsa_debug_bounds and epp) else 0
+    dbg_pages = -(-k_idx.shape[0] // epp) if dbg else 0
+    M_pad = triton.cdiv(max(M_cand, 1), block_n) * block_n
+    if scores is None:
+        S_stride = max(block_n, triton.next_power_of_2(M_pad))
+        scores = g_tensor_cache.get_scratch(
+            q_idx.device, R * S_stride, torch.half, "dsa_cand_scores", R
+        ).view(R, S_stride)
+    else:
+        S_stride = scores.shape[1]
+        assert scores.shape[0] >= R and S_stride >= M_pad and S_stride % 8 == 0 \
+            and scores.stride(1) == 1 and scores.stride(0) == S_stride, \
+            "dsa_indexer_cand_scores: score backing must be a row-contiguous (>= R, >= M_pad) view"
+    with torch.cuda.device(q_idx.device):
+        seq_arg = multirow_seq if is_mr else 1
+        c_args = (q_idx, weights, k_idx, cand_idx, scores, R, q_pos0, bound_max, bt, npr, K_blk, S_stride, seq_arg)
+        def c_consts(bn):
+            return dict(
+                H_i = H_i, H_pad = max(triton.next_power_of_2(H_i), 16), D_i = D_i,
+                BS = block_size, compress_rate = compress_rate,
+                scale = scale, BLOCK_N = bn,
+                MULTIROW = 1 if is_mr else 0,
+                EPP = epp, DEBUG_BOUNDS = dbg, DEBUG_PAGES = dbg_pages,
+            )
+        bn_pick = pick_config(
+            q_idx.device, "dsa_indexer_cand_fewq",
+            (H_i, D_i, block_size, compress_rate, is_mr,
+             epp, dbg, num_warps, num_stages, block_n),
+            halving_ladder(block_n),
+            lambda bn: shared_bytes(
+                _dsa_indexer_cand_fewq_kernel, c_args, **c_consts(bn),
+                num_warps = num_warps, num_stages = num_stages,
+            ),
+        )
+        grid = (R, triton.cdiv(max(M_cand, 1), bn_pick))
+        _dsa_indexer_cand_fewq_kernel[grid](
+            *c_args, **c_consts(bn_pick), num_warps = num_warps, num_stages = num_stages,
+        )
+    return scores[:, :M_cand]
